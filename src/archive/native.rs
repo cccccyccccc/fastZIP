@@ -14,7 +14,7 @@ pub(crate) use super::platform::DeferredFileCloser;
 use super::parallel_stream::{
     ParallelGzipReader, ParallelLz4Reader, ParallelZstdReader, open_parallel_bzip2_reader,
     parallel_decode_threads, try_extract_gzip_mmap_parallel, try_extract_lz4_mmap_parallel,
-    try_extract_zstd_mmap_parallel,
+    try_extract_zstd_mmap_parallel_with_dict,
 };
 use super::split_reader::SplitVolumeReader;
 use super::{
@@ -287,6 +287,9 @@ impl NativeBackend {
                 )
             }
             ArchiveFormat::Zst => {
+                let dict = super::codecs::zstd_dict::load_optional_zstd_dict(
+                    options.zstd_dict.as_deref(),
+                )?;
                 if let Some(report) = try_extract_single_file_mmap(
                     path,
                     ".zst",
@@ -294,11 +297,21 @@ impl NativeBackend {
                     plan,
                     progress,
                     should_cancel,
-                    |mmap, dest, cancel| try_extract_zstd_mmap_parallel(mmap, dest, cancel),
+                    |mmap, dest, cancel| {
+                        try_extract_zstd_mmap_parallel_with_dict(
+                            mmap,
+                            dest,
+                            dict.as_deref().map(|v| v.as_slice()),
+                            cancel,
+                        )
+                    },
                 )? {
                     return Ok(report);
                 }
-                let (reader, logical_path) = open_parallel_zstd_reader_for_path(path)?;
+                let (reader, logical_path) = open_parallel_zstd_reader_for_path_with_dict(
+                    path,
+                    options.zstd_dict.as_deref(),
+                )?;
                 extract_single_file(
                     reader,
                     &logical_path,
@@ -333,7 +346,7 @@ impl NativeBackend {
                 )
             }
             ArchiveFormat::TarZst => extract_tar(
-                open_parallel_zstd_reader_for_path(path)?.0,
+                open_parallel_zstd_reader_for_path_with_dict(path, options.zstd_dict.as_deref())?.0,
                 options,
                 plan,
                 progress,
@@ -395,29 +408,6 @@ impl NativeBackend {
             excluded_paths,
             output_path,
             options,
-            progress,
-            should_cancel,
-        )
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn compress_to_zip_with_progress_and_cancel<F, C>(
-        &self,
-        sources: &[PathBuf],
-        excluded_paths: &[PathBuf],
-        output_path: &Path,
-        progress: &mut F,
-        should_cancel: &mut C,
-    ) -> Result<CompressionReport>
-    where
-        F: FnMut(u64),
-        C: FnMut() -> bool,
-    {
-        self.compress_with_options_and_exclusions_and_progress_and_cancel(
-            sources,
-            excluded_paths,
-            output_path,
-            CompressionOptions::default(),
             progress,
             should_cancel,
         )
@@ -522,20 +512,44 @@ pub(crate) fn open_parallel_gzip_reader_for_path(path: &Path) -> Result<(Box<dyn
 }
 
 pub(crate) fn open_parallel_zstd_reader_for_path(path: &Path) -> Result<(Box<dyn Read>, PathBuf)> {
+    open_parallel_zstd_reader_for_path_with_dict(path, None)
+}
+
+pub(crate) fn open_parallel_zstd_reader_for_path_with_dict(
+    path: &Path,
+    zstd_dict: Option<&Path>,
+) -> Result<(Box<dyn Read>, PathBuf)> {
+    let dict = super::codecs::zstd_dict::load_optional_zstd_dict(zstd_dict)?;
     let (reader, logical_path) = open_archive_input_reader(path)?;
     let threads = parallel_decode_threads();
     if let ArchiveInputReader::Single(buf_reader) = reader {
         let file = buf_reader.into_inner();
         if threads > 1
             && let Some(mmap) = try_mmap_file(&file)
-            && let Some(par) = ParallelZstdReader::try_from_mmap(Arc::new(mmap), threads)
+            && let Some(par) =
+                ParallelZstdReader::try_from_mmap_with_dict(Arc::new(mmap), threads, dict.clone())
         {
             return Ok((Box::new(par), logical_path));
         }
         let reopened = BufReader::with_capacity(ARCHIVE_IO_BUF_BYTES, file);
-        return Ok((Box::new(ZstdDecoder::new(reopened)?), logical_path));
+        return match dict.as_deref() {
+            Some(d) => Ok((
+                Box::new(ZstdDecoder::with_dictionary(reopened, d)?),
+                logical_path,
+            )),
+            None => Ok((Box::new(ZstdDecoder::new(reopened)?), logical_path)),
+        };
     }
-    Ok((Box::new(ZstdDecoder::new(reader)?), logical_path))
+    match dict.as_deref() {
+        Some(d) => Ok((
+            Box::new(ZstdDecoder::with_dictionary(
+                BufReader::with_capacity(ARCHIVE_IO_BUF_BYTES, reader),
+                d,
+            )?),
+            logical_path,
+        )),
+        None => Ok((Box::new(ZstdDecoder::new(reader)?), logical_path)),
+    }
 }
 
 pub(crate) fn open_parallel_xz_reader_for_path(path: &Path) -> Result<(Box<dyn Read>, PathBuf)> {
@@ -756,6 +770,7 @@ mod tests {
                     password: None,
                     filename_encoding: FilenameEncoding::Utf8,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_delta| {},
@@ -886,6 +901,7 @@ mod tests {
                 password: None,
                 filename_encoding: FilenameEncoding::Utf8,
                 scan_files: false,
+                zstd_dict: None,
             },
             &ExtractPathPlan::default(),
             &mut |_delta| {},
@@ -905,6 +921,7 @@ mod tests {
                     password: Some(password.to_string()),
                     filename_encoding: FilenameEncoding::Utf8,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_delta| {},
@@ -990,6 +1007,7 @@ mod tests {
                     password: None,
                     filename_encoding: FilenameEncoding::Utf8,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_delta| {},
@@ -1083,6 +1101,7 @@ mod tests {
                     password: None,
                     filename_encoding: FilenameEncoding::Utf8,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_delta| {},
@@ -1178,6 +1197,7 @@ mod tests {
                     password: None,
                     filename_encoding: FilenameEncoding::Utf8,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_delta| {},
@@ -1278,6 +1298,7 @@ mod tests {
                         password: None,
                         filename_encoding: FilenameEncoding::Utf8,
                         scan_files: false,
+                        zstd_dict: None,
                     },
                     &ExtractPathPlan::default(),
                     &mut |_delta| {},
@@ -1298,6 +1319,7 @@ mod tests {
                     password: Some(password.to_string()),
                     filename_encoding: FilenameEncoding::Utf8,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_delta| {},
@@ -1361,6 +1383,7 @@ mod tests {
                         password: None,
                         filename_encoding: FilenameEncoding::Utf8,
                         scan_files: false,
+                        zstd_dict: None,
                     },
                     &ExtractPathPlan::default(),
                     &mut |_delta| {},
@@ -1408,6 +1431,7 @@ mod tests {
                     password: None,
                     filename_encoding: FilenameEncoding::Utf8,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_delta| {},
@@ -1459,6 +1483,7 @@ mod tests {
                         password: None,
                         filename_encoding: FilenameEncoding::Utf8,
                         scan_files: false,
+                        zstd_dict: None,
                     },
                     &ExtractPathPlan::default(),
                     &mut |_delta| {},
@@ -1485,10 +1510,11 @@ mod tests {
         fs::write(&archive_path, &existing_bytes).unwrap();
 
         let processed = std::cell::Cell::new(0u64);
-        let result = backend.compress_to_zip_with_progress_and_cancel(
+        let result = backend.compress_with_options_and_exclusions_and_progress_and_cancel(
             &[source_path],
             &[],
             &archive_path,
+            CompressionOptions::default(),
             &mut |delta| processed.set(processed.get().saturating_add(delta)),
             &mut || processed.get() >= 64 * 1024,
         );
@@ -1534,6 +1560,7 @@ mod tests {
                 password: None,
                 filename_encoding: FilenameEncoding::Utf8,
                 scan_files: false,
+                zstd_dict: None,
             },
             &plan,
             &mut |delta| processed.set(processed.get().saturating_add(delta)),
@@ -1659,6 +1686,7 @@ mod tests {
                     password: None,
                     filename_encoding: FilenameEncoding::Gbk,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_| {},
@@ -1716,6 +1744,7 @@ mod tests {
                     password: None,
                     filename_encoding: FilenameEncoding::Auto,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_| {},
@@ -1769,6 +1798,7 @@ mod tests {
                     split_volume_size: None,
                     sfx: false,
                     modern_7z: false,
+                    zstd_dict: None,
                 },
                 &mut |_| {},
                 &mut || false,
@@ -1788,6 +1818,7 @@ mod tests {
                     password: None,
                     filename_encoding: FilenameEncoding::Auto,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_| {},
@@ -1821,6 +1852,7 @@ mod tests {
                     split_volume_size: None,
                     sfx: false,
                     modern_7z: false,
+                    zstd_dict: None,
                 },
                 &mut |_| {},
                 &mut || false,
@@ -1838,6 +1870,7 @@ mod tests {
                     password: Some("secret123".to_string()),
                     filename_encoding: FilenameEncoding::Auto,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_| {},
@@ -1881,6 +1914,7 @@ mod tests {
                         split_volume_size: None,
                         sfx: false,
                         modern_7z: false,
+                        zstd_dict: None,
                     },
                     &mut |_| {},
                     &mut || false,
@@ -1899,6 +1933,7 @@ mod tests {
                         password: None,
                         filename_encoding: FilenameEncoding::Auto,
                         scan_files: false,
+                        zstd_dict: None,
                     },
                     &ExtractPathPlan::default(),
                     &mut |_| {},
@@ -1946,6 +1981,7 @@ mod tests {
                     password: None,
                     filename_encoding: FilenameEncoding::Auto,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_| {},
@@ -1985,6 +2021,7 @@ mod tests {
                     split_volume_size: None,
                     sfx: false,
                     modern_7z: false,
+                    zstd_dict: None,
                 },
                 &mut |_| {},
                 &mut || false,
@@ -2003,6 +2040,7 @@ mod tests {
                     password: None,
                     filename_encoding: FilenameEncoding::Auto,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_| {},
@@ -2044,6 +2082,7 @@ mod tests {
                     split_volume_size: None,
                     sfx: false,
                     modern_7z: false,
+                    zstd_dict: None,
                 },
                 &mut |_| {},
                 &mut || false,
@@ -2062,6 +2101,7 @@ mod tests {
                     password: Some("pw-test".to_string()),
                     filename_encoding: FilenameEncoding::Auto,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_| {},
@@ -2132,6 +2172,7 @@ mod tests {
                     split_volume_size: None,
                     sfx: false,
                     modern_7z: false,
+                    zstd_dict: None,
                 },
                 &mut |_| {},
                 &mut || false,
@@ -2150,6 +2191,7 @@ mod tests {
                     password: None,
                     filename_encoding: FilenameEncoding::Auto,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_| {},
@@ -2180,6 +2222,7 @@ mod tests {
                     password: None,
                     filename_encoding: FilenameEncoding::Auto,
                     scan_files: false,
+                    zstd_dict: None,
                 },
                 &ExtractPathPlan::default(),
                 &mut |_| {},

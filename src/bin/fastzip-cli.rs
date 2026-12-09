@@ -11,8 +11,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use fastzip::archive::{
     ArchiveFormat, ArchiveService, CompressionFormat, CompressionLevel, CompressionOptions,
-    ExtractOptions, OverwriteMode, ZipCompressionMethod, all_supported_formats,
-    parse_volume_size_spec, suggested_extract_output_dir,
+    DEFAULT_ZSTD_DICT_BYTES, ExtractOptions, OverwriteMode, ZipCompressionMethod,
+    all_supported_formats, parse_volume_size_spec, suggested_extract_output_dir,
+    train_zstd_dictionary_from_paths,
 };
 use fastzip::encoding::FilenameEncoding;
 use fastzip::{benchmark, hash, settings};
@@ -37,6 +38,8 @@ enum Command {
         password: Option<String>,
         #[arg(long, value_enum, value_name = "FORMAT")]
         format: Option<ArchiveFormatArg>,
+        #[arg(long, value_name = "PATH")]
+        zstd_dict: Option<PathBuf>,
     },
     List {
         archive: PathBuf,
@@ -61,6 +64,8 @@ enum Command {
         codepage: Option<String>,
         #[arg(long)]
         scan: bool,
+        #[arg(long, value_name = "PATH")]
+        zstd_dict: Option<PathBuf>,
     },
     Compress {
         #[arg(required = true)]
@@ -90,6 +95,16 @@ enum Command {
             help = "Enable modern 7Z/XZ filters (ARM64/RISC-V BCJ, 128 MiB Ultra dict; requires 7-Zip >= 23.00)"
         )]
         modern_7z: bool,
+        #[arg(long, value_name = "PATH")]
+        zstd_dict: Option<PathBuf>,
+    },
+    TrainDict {
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = DEFAULT_ZSTD_DICT_BYTES)]
+        max_size: usize,
     },
     Formats,
     Backends,
@@ -188,14 +203,24 @@ fn run() -> Result<()> {
             archive,
             password,
             format,
+            zstd_dict,
         } => {
             let report = if is_stdin_path(&archive) {
                 let fmt = format.ok_or_else(|| {
                     anyhow::anyhow!("--format is required when reading archive from stdin")
                 })?;
-                service.test_archive_from_stdin(map_archive_format(fmt), password.as_deref())?
+                service.test_archive_from_stdin_with_dict(
+                    map_archive_format(fmt),
+                    password.as_deref(),
+                    zstd_dict.as_deref(),
+                )?
             } else {
-                service.test_archive_with_password(&archive, password.as_deref())?
+                service.test_archive_with_dict(
+                    &archive,
+                    password.as_deref(),
+                    format.map(map_archive_format),
+                    zstd_dict.as_deref(),
+                )?
             };
             println!("archive: {}", report.archive_path.display());
             println!("format: {}", report.format);
@@ -287,6 +312,7 @@ fn run() -> Result<()> {
             format,
             codepage,
             scan,
+            zstd_dict,
         } => {
             let filename_encoding = parse_codepage(codepage.as_deref());
             if is_stdin_path(&archive) {
@@ -303,6 +329,7 @@ fn run() -> Result<()> {
                         password,
                         filename_encoding,
                         scan_files: scan,
+                        zstd_dict,
                     },
                 )?;
                 println!("archive: <stdin>");
@@ -330,6 +357,7 @@ fn run() -> Result<()> {
                         password,
                         filename_encoding,
                         scan_files: scan,
+                        zstd_dict,
                     },
                 )?;
                 println!("archive: {}", archive.display());
@@ -351,6 +379,7 @@ fn run() -> Result<()> {
             format,
             sfx,
             modern_7z,
+            zstd_dict,
         } => {
             let split_volume_size = volume_size
                 .as_deref()
@@ -414,6 +443,7 @@ fn run() -> Result<()> {
                 split_volume_size,
                 sfx,
                 modern_7z,
+                zstd_dict,
             };
             if is_stdout_path(&output) {
                 let report = service.compress_to_stdout(&inputs, options)?;
@@ -430,6 +460,21 @@ fn run() -> Result<()> {
                 println!("input bytes: {}", report.input_bytes);
                 println!("output bytes: {}", report.output_bytes);
             }
+        }
+        Command::TrainDict {
+            inputs,
+            output,
+            max_size,
+        } => {
+            let dict = train_zstd_dictionary_from_paths(&inputs, max_size)?;
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&output, &dict)?;
+            println!("dictionary: {}", output.display());
+            println!("bytes: {}", dict.len());
         }
         Command::Formats => {
             for suffix in all_supported_formats() {

@@ -7,9 +7,8 @@ use anyhow::Result;
 use super::super::native::{ArchiveInputReader, open_archive_input_reader};
 use super::super::test::TestReport;
 use super::super::{
-    ArchiveEntry, ArchiveFormat, ExtractOptions, ExtractPathPlan, ExtractionReport,
-    contains_unsafe_components, ensure_directory_cached, resolve_output_path,
-    sanitize_relative_path, try_mmap_file,
+    ArchiveFormat, ExtractOptions, ExtractPathPlan, ExtractionReport, contains_unsafe_components,
+    ensure_directory_cached, resolve_output_path, sanitize_relative_path, try_mmap_file,
 };
 use crate::archive::codecs::{
     MmapWriteItem, check_destination_overwrite, create_parent_dirs_for_items,
@@ -330,9 +329,6 @@ pub(crate) fn try_test_tar_mmap(
     report.elapsed = started.elapsed();
     Ok(Some(report))
 }
-
-#[allow(dead_code)]
-fn _list_compat_unused(_: &[ArchiveEntry]) {}
 
 #[cfg(test)]
 mod tests {

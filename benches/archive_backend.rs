@@ -3,8 +3,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use bzip2::Compression as BzCompression;
-use bzip2::write::BzEncoder;
+use bzip2_turbo::Compression as BzCompression;
+use bzip2_turbo::write::BzEncoder;
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use fastzip::archive::{ArchiveService, ExtractOptions, OverwriteMode};
 use fastzip::encoding::FilenameEncoding;
@@ -102,6 +102,7 @@ fn archive_extract_benchmarks(c: &mut Criterion) {
                             filename_encoding: FilenameEncoding::Utf8,
                             password: None,
                             scan_files: false,
+                            zstd_dict: None,
                         },
                     )
                     .unwrap();
@@ -125,6 +126,7 @@ fn archive_extract_benchmarks(c: &mut Criterion) {
                             filename_encoding: FilenameEncoding::Utf8,
                             password: None,
                             scan_files: false,
+                            zstd_dict: None,
                         },
                     )
                     .unwrap();
@@ -148,6 +150,7 @@ fn archive_extract_benchmarks(c: &mut Criterion) {
                             filename_encoding: FilenameEncoding::Utf8,
                             password: None,
                             scan_files: false,
+                            zstd_dict: None,
                         },
                     )
                     .unwrap();
@@ -171,6 +174,7 @@ fn archive_extract_benchmarks(c: &mut Criterion) {
                             filename_encoding: FilenameEncoding::Utf8,
                             password: None,
                             scan_files: false,
+                            zstd_dict: None,
                         },
                     )
                     .unwrap();
@@ -199,6 +203,7 @@ fn archive_extract_benchmarks(c: &mut Criterion) {
                             filename_encoding: FilenameEncoding::Utf8,
                             password: None,
                             scan_files: false,
+                            zstd_dict: None,
                         },
                     )
                     .unwrap();

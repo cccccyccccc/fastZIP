@@ -108,33 +108,86 @@ jobs:
           cargo build --no-default-features --release --target ${{ matrix.target }} --bin fastzip-cli
 
           python - "$CLI_BIN" "$PGO_DIR" <<'PY'
-          import gzip, os, shutil, subprocess, sys, tempfile, zipfile
+          import gzip, os, shutil, subprocess, sys, tempfile, urllib.request, zipfile
           from pathlib import Path
+
+          SILESIA_URL = "https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip"
+          SILESIA_FILES = 12
+          SILESIA_BYTES = 211_938_580
 
           cli, pgo_dir = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
           work = Path(tempfile.mkdtemp(prefix="fz-pgo-train-"))
+
+          def try_prepare_silesia(cache_root: Path) -> Path | None:
+              silesia_dir = cache_root / "silesia"
+              try:
+                  if silesia_dir.is_dir():
+                      files = [p for p in silesia_dir.iterdir() if p.is_file()]
+                      if len(files) == SILESIA_FILES and sum(p.stat().st_size for p in files) == SILESIA_BYTES:
+                          return silesia_dir
+                  cache_root.mkdir(parents=True, exist_ok=True)
+                  arc = cache_root / "silesia.zip"
+                  req = urllib.request.Request(SILESIA_URL, headers={"User-Agent": "fastzip-pgo"})
+                  with urllib.request.urlopen(req, timeout=30) as resp, arc.open("wb") as out:
+                      shutil.copyfileobj(resp, out, length=1024 * 1024)
+                  shutil.rmtree(silesia_dir, ignore_errors=True)
+                  silesia_dir.mkdir(parents=True, exist_ok=True)
+                  with zipfile.ZipFile(arc, "r") as zf:
+                      for info in zf.infolist():
+                          if info.is_dir():
+                              continue
+                          target = silesia_dir / Path(info.filename).name
+                          with zf.open(info) as s, target.open("wb") as d:
+                              shutil.copyfileobj(s, d, length=1024 * 1024)
+                  files = [p for p in silesia_dir.iterdir() if p.is_file()]
+                  if len(files) == SILESIA_FILES and sum(p.stat().st_size for p in files) == SILESIA_BYTES:
+                      return silesia_dir
+              except Exception as exc:
+                  print(f"Silesia PGO corpus download unavailable ({exc}); using synthetic corpus", flush=True)
+              return None
+
           try:
               src = work / "corpus"
               src.mkdir()
+              runner_tmp = Path(os.environ.get("RUNNER_TEMP", str(work)))
+              silesia_dir = try_prepare_silesia(runner_tmp / "fastzip-pgo-silesia")
+
               block = (b"pub fn bench_pgo(x: usize) -> usize { x.wrapping_mul(2654435761) ^ 0x55 }\n" * 1600)
-              for i in range(48):
-                  sub = src / f"d_{i // 8:02d}"
-                  sub.mkdir(exist_ok=True)
-                  (sub / f"f_{i:02d}.rs").write_bytes(f"// {i}\n".encode() + block)
-              # Multi-version cross-folder clones to exercise SimHash clustering
+              if silesia_dir is not None:
+                  print("Using verified Silesia corpus subset for PGO training", flush=True)
+                  for name in ["dickens", "xml", "sao", "ooffice", "samba"]:
+                      p = silesia_dir / name
+                      if p.is_file():
+                          shutil.copy2(p, src / name)
+                  big = work / "mozilla_16m.bin"
+                  moz = silesia_dir / "mozilla"
+                  if moz.is_file():
+                      with moz.open("rb") as mf:
+                          big.write_bytes(mf.read(16 * 1024 * 1024))
+                  else:
+                      big.write_bytes(block * 140)
+              else:
+                  for i in range(48):
+                      sub = src / f"d_{i // 8:02d}"
+                      sub.mkdir(exist_ok=True)
+                      (sub / f"f_{i:02d}.rs").write_bytes(f"// {i}\n".encode() + block)
+                  big = work / "big.log"
+                  big.write_bytes((b"2026-12-08T20:00:00Z INFO frame_chunk=ok bytes=4096 status=200\n" * 200000)[:16 * 1024 * 1024])
+
+              # Multi-version cross-folder clones to exercise SimHash / MIH solid clustering
+              (src / "d_00").mkdir(exist_ok=True)
+              (src / "d_05").mkdir(exist_ok=True)
               (src / "d_00" / "clone_a.txt").write_bytes(block[:16384])
               (src / "d_05" / "renamed_clone.cfg").write_bytes(block[:16384] + b"// v2\n")
 
               small_src = work / "small"
               small_src.mkdir()
               for i in range(120):
-                  (small_src / f"s_{i:03d}.json").write_bytes(f'{{"id":{i},"status":"ok"}}\n'.encode() * 20)
+                  (small_src / f"s_{i:03d}.json").write_bytes(f'{{"id":{i},"status":"ok","region":"us-east"}}\n'.encode() * 20)
 
-              big = work / "big.log"
-              big.write_bytes((b"2026-12-08T20:00:00Z INFO frame_chunk=ok bytes=4096 status=200\n" * 200000)[:16 * 1024 * 1024])
               out_dir = work / "out"
 
-              # Train Fastest (deflate_turbo + liblz4), Normal (libdeflater + XZ/BZ2/7Z), and Ultra (Zopfli)
+              # Train Fastest (deflate_turbo + liblz4) and Normal (libdeflater + XZ/BZ2/7Z + Delta/MIH)
               for lvl in ["fastest", "normal"]:
                   for ext in [".zip", ".7z", ".tar", ".tar.gz", ".tar.zst", ".tar.lz4", ".tar.bz2"]:
                       arc = work / f"m_{lvl}{ext}"
@@ -143,11 +196,28 @@ jobs:
                       shutil.rmtree(out_dir, ignore_errors=True)
                       subprocess.run([str(cli), "extract", "--overwrite", "overwrite", "-o", str(out_dir), str(arc)], check=True)
 
-              ultra_zip = work / "ultra_small.zip"
-              subprocess.run([str(cli), "compress", "--level", "ultra", "-o", str(ultra_zip), str(small_src)], check=True)
+              # Train Maximum (deflate_optimal) and Ultra (Zopfli + deflate_optimal > 4 MiB)
+              max_zip = work / "max_big.zip"
+              subprocess.run([str(cli), "compress", "--level", "maximum", "-o", str(max_zip), str(big)], check=True)
+              subprocess.run([str(cli), "test", str(max_zip)], check=True)
+              shutil.rmtree(out_dir, ignore_errors=True)
+              subprocess.run([str(cli), "extract", "--overwrite", "overwrite", "-o", str(out_dir), str(max_zip)], check=True)
+
+              ultra_inputs = [small_src, big]
+              ultra_zip = work / "ultra_mix.zip"
+              subprocess.run([str(cli), "compress", "--level", "ultra", "-o", str(ultra_zip)] + [str(p) for p in ultra_inputs], check=True)
               subprocess.run([str(cli), "test", str(ultra_zip)], check=True)
               shutil.rmtree(out_dir, ignore_errors=True)
               subprocess.run([str(cli), "extract", "--overwrite", "overwrite", "-o", str(out_dir), str(ultra_zip)], check=True)
+
+              # Train Zstd dictionary training & dictionary compress/test/extract paths
+              dict_path = work / "small.zdict"
+              subprocess.run([str(cli), "train-dict", "-o", str(dict_path), str(small_src)], check=True)
+              dict_arc = work / "small_dict.tar.zst"
+              subprocess.run([str(cli), "compress", "--zstd-dict", str(dict_path), "-o", str(dict_arc), str(small_src)], check=True)
+              subprocess.run([str(cli), "test", "--zstd-dict", str(dict_path), str(dict_arc)], check=True)
+              shutil.rmtree(out_dir, ignore_errors=True)
+              subprocess.run([str(cli), "extract", "--overwrite", "overwrite", "--zstd-dict", str(dict_path), "-o", str(out_dir), str(dict_arc)], check=True)
 
               for lvl in ["fastest", "normal"]:
                   for ext in [".gz", ".xz", ".zst", ".lz4", ".bz2"]:
@@ -167,7 +237,7 @@ jobs:
 
               ext_zip = work / "ext_std.zip"
               with zipfile.ZipFile(ext_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-                  zf.write(big, arcname="big.log")
+                  zf.write(big, arcname=big.name)
               subprocess.run([str(cli), "test", str(ext_zip)], check=True)
               shutil.rmtree(out_dir, ignore_errors=True)
               subprocess.run([str(cli), "extract", "--overwrite", "overwrite", "-o", str(out_dir), str(ext_zip)], check=True)

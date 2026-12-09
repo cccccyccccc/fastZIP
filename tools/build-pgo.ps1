@@ -41,7 +41,7 @@ try {
         & cargo build --release --no-default-features --bin fastzip-cli
         if ($LASTEXITCODE -ne 0) { throw "Instrumented build failed." }
 
-        Write-Host "[2/4] Generating representative Pass 9 archive corpus & collecting profile data..." -ForegroundColor Cyan
+        Write-Host "[2/4] Generating representative archive corpus & collecting profile data..." -ForegroundColor Cyan
         $sampleText = ("FastZIP PGO training payload line with structured fields and repetitive entropy.`r`n" * 6000)
         for ($i = 0; $i -lt 48; $i++) {
             [System.IO.File]::WriteAllText((Join-Path $corpusDir "doc_$i.txt"), $sampleText)
@@ -95,11 +95,30 @@ try {
             }
         }
 
+        $maxZip = Join-Path $outDir "maximum_big.zip"
+        & $cli compress --level maximum $bigLog -o $maxZip | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "PGO Maximum optimal-DEFLATE ZIP failed" }
+        & $cli test $maxZip | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "PGO Maximum optimal-DEFLATE test failed" }
+
         $ultraZip = Join-Path $outDir "ultra_small.zip"
         & $cli compress --level ultra $smallDir -o $ultraZip | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "PGO Ultra Zopfli ZIP failed" }
         & $cli test $ultraZip | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "PGO Ultra Zopfli test failed" }
+
+        $zdict = Join-Path $outDir "small.zdict"
+        & $cli train-dict $smallDir -o $zdict | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "PGO Zstd train-dict failed" }
+        $dictArc = Join-Path $outDir "small_dict.tar.zst"
+        & $cli compress --zstd-dict $zdict $smallDir -o $dictArc | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "PGO Zstd dict compress failed" }
+        & $cli test --zstd-dict $zdict $dictArc | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "PGO Zstd dict test failed" }
+        $dictOut = Join-Path $extractDir "small_dict"
+        New-Item -ItemType Directory -Force -Path $dictOut | Out-Null
+        & $cli extract --zstd-dict $zdict $dictArc -o $dictOut --overwrite overwrite | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "PGO Zstd dict extract failed" }
 
         $py = Get-Command python -ErrorAction SilentlyContinue
         if ($py) {

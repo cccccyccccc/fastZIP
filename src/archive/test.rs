@@ -21,11 +21,11 @@ use super::codecs::xz_parallel::try_test_xz_mmap_parallel;
 use super::native::{
     ARCHIVE_IO_BUF_BYTES, ArchiveInputReader, open_archive_buffered, open_archive_input_reader,
     open_file_sequential, open_parallel_gzip_reader_for_path, open_parallel_xz_reader_for_path,
-    open_parallel_zstd_reader_for_path,
+    open_parallel_zstd_reader_for_path_with_dict,
 };
 use super::parallel_stream::{
     ParallelLz4Reader, open_parallel_bzip2_reader, parallel_decode_threads,
-    try_test_gzip_mmap_parallel, try_test_lz4_mmap_parallel, try_test_zstd_mmap_parallel,
+    try_test_gzip_mmap_parallel, try_test_lz4_mmap_parallel, try_test_zstd_mmap_parallel_with_dict,
 };
 use super::{
     ArchiveFormat, ZipChunkIndex, build_zip_chunk_spans, decompress_zip_chunk_raw,
@@ -48,7 +48,19 @@ pub struct TestReport {
 }
 
 pub(crate) fn test_archive(path: &Path, password: Option<&str>) -> Result<TestReport> {
-    let format = ArchiveFormat::detect(path)?;
+    test_archive_with_dict(path, password, None, None)
+}
+
+pub(crate) fn test_archive_with_dict(
+    path: &Path,
+    password: Option<&str>,
+    format_override: Option<ArchiveFormat>,
+    zstd_dict: Option<&Path>,
+) -> Result<TestReport> {
+    let format = match format_override {
+        Some(f) => f,
+        None => ArchiveFormat::detect(path)?,
+    };
     let started = Instant::now();
 
     match format {
@@ -76,7 +88,7 @@ pub(crate) fn test_archive(path: &Path, password: Option<&str>) -> Result<TestRe
             test_tar(path, &format, started, || Ok(reader))
         }
         ArchiveFormat::TarZst => {
-            let reader = open_parallel_zstd_reader_for_path(path)?.0;
+            let reader = open_parallel_zstd_reader_for_path_with_dict(path, zstd_dict)?.0;
             test_tar(path, &format, started, || Ok(reader))
         }
         ArchiveFormat::TarLz4 => {
@@ -119,13 +131,14 @@ pub(crate) fn test_archive(path: &Path, password: Option<&str>) -> Result<TestRe
             })
         }
         ArchiveFormat::Zst => {
+            let dict = super::codecs::zstd_dict::load_optional_zstd_dict(zstd_dict)?;
             if let Some(report) = try_test_stream_mmap(path, &format, started, |mmap| {
-                try_test_zstd_mmap_parallel(mmap)
+                try_test_zstd_mmap_parallel_with_dict(mmap, dict.as_deref().map(|v| v.as_slice()))
             })? {
                 return Ok(report);
             }
             test_stream(path, &format, started, || {
-                open_parallel_zstd_reader_for_path(path).map(|(r, _)| r)
+                open_parallel_zstd_reader_for_path_with_dict(path, zstd_dict).map(|(r, _)| r)
             })
         }
         ArchiveFormat::Lz4 => {

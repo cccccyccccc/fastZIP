@@ -1,150 +1,190 @@
+<div align="center">
+
+<img src="../assets/fastzip-icon.png" width="96" height="96" alt="FastZIP" />
+
 # FastZIP
 
-[English](../README.md) | [简体中文](README_zh.md) | [日本語](README_ja.md) | [한국어](README_ko.md) | [Français](README_fr.md) | [Deutsch](README_de.md) | [Español](README_es.md) | [Italiano](README_it.md) | [Português](README_pt-BR.md) | **Русский** | [العربية](README_ar.md) | [Türkçe](README_tr.md)
+**Быстрый, тихий и лаконичный архиватор с открытым исходным кодом.**
 
-<img src="../assets/fastzip-icon.svg" width="64" height="64" align="right">
+[![CI](https://github.com/cccccyccccc/fastZIP/actions/workflows/ci.yml/badge.svg)](https://github.com/cccccyccccc/fastZIP/actions/workflows/ci.yml)
+[![Release](https://github.com/cccccyccccc/fastZIP/actions/workflows/release.yml/badge.svg)](https://github.com/cccccyccccc/fastZIP/actions/workflows/release.yml)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-2968f5.svg)](../LICENSE)
+![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-18181b.svg)
 
-Нативное средство работы с архивами на Rust с GUI и CLI. Сжатие, распаковка, проверка и бенчмарк — всё в одном бинарном файле, без внешних зависимостей для распространённых форматов.
+[**Скачать последний релиз**](https://github.com/cccccyccccc/fastZIP/releases) · [Тесты производительности](#тесты-производительности) · [Поддерживаемые форматы](#поддерживаемые-форматы)
 
-## Возможности
+[English](../README.md) · [简体中文](README_zh.md) · [日本語](README_ja.md) · [한국어](README_ko.md) · [Français](README_fr.md) · [Deutsch](README_de.md) · [Español](README_es.md) · [Italiano](README_it.md) · [Português](README_pt-BR.md) · **Русский** · [العربية](README_ar.md) · [Türkçe](README_tr.md)
 
-- **Сжатие и распаковка** — 12 форматов вывода с 5 уровнями сжатия
-- **Проверка целостности** — обход записей и проверка CRC32 без распаковки
-- **Бенчмарк производительности** — встроенный набор тестов для всех комбинаций форматов и уровней
-- **Самораспаковывающиеся архивы** — упаковка любого архива в автономный .exe (SFX)
-- **AMSI-сканирование** — опциональная интеграция с антивирусным интерфейсом Windows
-- **Хеш/контрольная сумма** — SHA-256, BLAKE3, CRC32 для любого файла
-- **Разделение на тома** — создание и чтение многотомных архивов (.zip, .7z)
-- **Защита паролем** — ZIP и 7z с AES-шифрованием
-- **Обработка кодировок** — автоматическое определение кодировки для не-UTF-8 имён файлов (Shift-JIS, GBK и др.)
-- **Поддержка каналов** — чтение/запись архивов из stdin/stdout (`-`)
-- **Предустановки сжатия** — сохранение и повторное использование настроек
-- **Чтение WIM / ISO** — просмотр файлов в образах WIM и ISO 9660
-- **Интеграция с Windows** — контекстное меню для сжатия/распаковки
-- **Локализация** — 12 языков
+</div>
+
+---
+
+FastZIP — лёгкий настольный менеджер архивов без рекламы на нативном многопоточном движке Rust. Мгновенно открывает огромные архивы, позволяет просматривать содержимое нажатием `Пробела`, аккуратно распаковывает без беспорядка в папках и использует всю мощь процессора на **Windows, macOS и Linux**.
+
+| Пик распаковки потока (512 МБ ZST / ZIP) | Пик проверки (512 МБ ZST / ZIP) | Распаковка Silesia ZIP (202,12 МиБ) | Параллельная распаковка `.gz` (`7z`) |
+| :---: | :---: | :---: | :---: |
+| **`3,226.7 MB/s`** · **`2,322.5 MB/s`** | **`6,106.7 MB/s`** · **`4,138.8 MB/s`** | **`1,283.6 MB/s`** (`6.48×` 7-Zip 26.06 · `7.56×` Bandizip) | **`1,257.9 MB/s`** (`3.14×` 7-Zip 26.06) |
+
+<sub>Стенд: Windows 11 · AMD Ryzen 9 7940HX (16C/32T) · NVMe, реальная запись на диск с проверкой SHA-256 (`fastzip-cli`). Полные таблицы и замеры CI на 3 ОС — в разделе [Тесты производительности](#тесты-производительности).</sub>
+
+---
+
+## Преимущества
+
+- **Минималистичный интерфейс с 2 режимами** — В шапке только **Обзор** и **Упаковка**, никакой рекламы и лишних панелей, автоматическая светлая/тёмная тема под систему.
+- **Многоядерная скорость во всех форматах** — Параллельное сжатие, распаковка и проверка для ZIP, 7Z (с фильтрацией исполняемых файлов x86), Zstandard, GZIP, BZip2, XZ и LZ4 — даже внутри одного крупного `.zip` или `.gz`.
+- **Умная распаковка** — Автоматически распознаёт одиночную корневую папку, чтобы на Рабочем столе и в Загрузках не появлялась свалка файлов.
+- **Мгновенный QuickLook по `Пробелу`** — Просмотр кода, текста, изображений и hex-дампа прямо в памяти (переключение стрелками `↑` / `↓` в реальном времени) и выборочное извлечение.
+- **Исправление кодировки в один клик** — Мгновенное переключение `Auto`, `UTF-8`, `GBK`, `Shift-JIS`, `EUC-KR` и `Windows-1251` для старых архивов с кракозябрами.
+- **Чистая распаковка** — Автоматически находит и пропускает системный мусор вроде `__MACOSX`, `.DS_Store`, `Thumbs.db` и `desktop.ini`.
+- **Всё нужное под рукой** — Шифрование AES (включая скрытие имён в 7Z), многотомные архивы `*.001` без склейки, тест целостности, однопроходные хэши `BLAKE3` / `SHA-256` / `CRC-32`, опциональная проверка Windows Defender AMSI и **контекстное меню Windows в 1 клик** без прав администратора.
+
+---
+
+## Тесты производительности
+
+Сравнение с **7-Zip 26.06**, **zstd v1.6.0**, **lz4 v1.11.1**, **pigz 2.8** и **Bandizip 7.19** на официальных корпусах (**Silesia** `202,12 МиБ` / 12 файлов + `silesia.tar` `202,15 МиБ`, **enwik8** `95,37 МиБ`), **2 000 мелких файлов** (`8,21 МиБ`) и потоке **512 МиБ** с записью на диск и проверкой SHA-256.
+
+### 1. Настольная рабочая станция (`Windows 11 · AMD Ryzen 9 7940HX 16C/32T · NVMe`)
+
+#### A. Официальные корпуса (`Silesia` · `enwik8`) и мелкие файлы
+
+| Нагрузка | Задача | FastZIP (`normal`, если не указано иное) | Конкурент (`7-Zip 26.06` / `Bandizip` / `zstd` / `lz4`) | Ускорение |
+| :--- | :--- | ---: | ---: | :--- |
+| **Silesia Dir** (202,12 МиБ, 12 ф.) | Сжатие ZIP | **629.1 ms** (`321.3 MB/s`, 66.74 MB / `33.02%`) | 7z `mx=5`: 6,766.2 ms (`30.97%`) · bz: 903.5 ms (`32.64%`) | **10.76×** 7-Zip · **1.44×** Bandizip |
+| **Silesia Dir** (202,12 МиБ, 12 ф.) | Распаковка ZIP | **157.5 ms** (`1,283.6 MB/s`) | 7z `mx=5`: 1,020.3 ms · bz: 1,190.5 ms | **6.48×** 7-Zip · **7.56×** Bandizip |
+| **Silesia Dir** (202,12 МиБ, 12 ф.) | Внешн. ZIP (`7z`) Распак. | **208.1 ms** (`971.1 MB/s`) | 7z `mx=5`: 1,020.3 ms | **4.90×** 7-Zip |
+| **Silesia Dir** (202,12 МиБ, 12 ф.) | 7Z Сжат. / Распак. | 23,978.5 ms (`25.40%`) / **769.8 ms** (`262.6 MB/s`) | 7z `mx=5`: 23,497.9 ms (`23.40%`) / 1,145.1 ms | Сжат. `0.98×` · Расп. **1.49×** 7-Zip · **1.84×** bz |
+| **Silesia Dir** (202,12 МиБ, 12 ф.) | `TAR.ZST` / `TAR.LZ4` / `TAR.XZ` | **232.8 / 221.4 / 769.6 ms** | — (`29.00%` / `37.04%` / `23.50%`) | `TAR.XZ` на уровне `7z` (`23.50%` vs `23.40%`) |
+| **`silesia.tar`** (202,15 МиБ) | ZIP Сжат. / Распак. | **529.5 ms** (`32.53%`) / **165.0 ms** (`1,225.2 MB/s`) | 7z `mx=5`: 14,804.4 ms (`30.96%`) / 771.4 ms | Сжат. **27.96×** · Расп. **4.68×** 7-Zip |
+| **`silesia.tar`** (202,15 МиБ) | Внешн. `.gz` / `.zip` (`7z`) Распак. | **200.1 ms** (`1,010.0 MB/s`) / **247.5 ms** (`816.8 MB/s`) | 7z `mx=5`: 762.8 ms (GZ) / 771.4 ms (ZIP) | **3.81×** (GZ) · **3.12×** (ZIP) 7-Zip |
+| **`silesia.tar`** (202,15 МиБ) | `BZ2` / `XZ` Распак. | **618.9 ms** (`25.90%`) / **527.5 ms** (`23.51%`) | 7z `mx=5`: 1,971.7 ms (`25.76%`) / 806.8 ms (`23.40%`) | **3.19×** (BZ2) · **1.53×** (XZ) 7-Zip |
+| **`silesia.tar`** (202,15 МиБ) | `ZST (fastest)` / `LZ4 (normal)` | 168.5 ms (`34.59%`) / 149.4 ms (`37.03%`) | `zstd -T0 -1`: 161.0 ms (`34.56%`) · `lz4 -9`: 91.1 ms | Нативные `zstd`/`lz4` быстрее на 1 TAR |
+| **`enwik8`** (95,37 МиБ) | ZIP Сжат. / Распак. | **156.6 ms** (`36.90%`) / **70.8 ms** (`1,347.4 MB/s`) | 7z `mx=5`: 8,043.0 ms (`35.19%`) / 449.1 ms | Сжат. **51.36×** · Расп. **6.34×** 7-Zip |
+| **`enwik8`** (95,37 МиБ) | Внешн. `.gz` (`7z`) Распак. | **124.3 ms** (`767.2 MB/s`) | 7z `mx=5`: 450.7 ms (`211.6 MB/s`) | **3.63×** 7-Zip |
+| **`enwik8`** (95,37 МиБ) | `7Z` / `BZ2` / `XZ` Распак. | **486.5 / 234.3 / 391.2 ms** | 7z `mx=5`: 720.4 / 1,090.0 / 694.6 ms | **1.48× / 4.65× / 1.78×** 7-Zip |
+| **2 000 мелких ф.** (8,21 МиБ) | ZIP / 7Z / `TAR.GZ` Распак. | **320.7 / 260.6 / 275.6 ms** | 7z: 1,172.5 (ZIP) / 983.1 (7Z) · bz: 886.9 ms (ZIP) | **3.66×** 7z ZIP · **3.77×** 7z 7Z · **2.77×** bz ZIP |
+
+#### B. Поток 512 МиБ и контрольные суммы (та же станция)
+
+| Нагрузка | Формат / Алгоритм | Сжатие / Хэш | Распаковка на диск | Тест целостности | Сравнение |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **Поток 512 МиБ** | `ZST` (`normal` / тест `fastest`) | **159.4 ms** (`3,211.9 MB/s`, `0.57%`) | **158.7 ms** (`3,226.7 MB/s`) | **107.2 ms** (`4,775.0 MB/s`) / **83.8 ms** (`6,106.7 MB/s`) | **1.73×** быстрее `zstd -T0 -3` (`274.4 ms`, `0.09%`) |
+| **Поток 512 МиБ** | `ZIP` (`normal`) | **361.8 ms** (`1,415.3 MB/s`, `22.85%`) | **220.5 ms** (`2,322.5 MB/s`) | **123.7 ms** (`4,138.8 MB/s`) | — |
+| **Поток 512 МиБ** | `GZ` (`normal`) | **418.2 ms** (`1,224.4 MB/s`, `22.85%`) | **233.4 ms** (`2,193.4 MB/s`) | **125.5 ms** (`4,078.8 MB/s`) | — |
+| **Поток 512 МиБ** | `LZ4` (`fastest` / `normal`) | **281.2 ms** (`1,820.8 MB/s`) / 556.3 ms | **180.1 ms** / **174.5 ms** (`2,933.7 MB/s`) | **104.6 ms** (`4,892.9 MB/s`) | **1.56×** быстрее `lz4 -1` (`271.5 ms`) |
+| **Поток 512 МиБ** | Внешн. `.gz` (`7z`, спекул. паралл.) | — | **407.0 ms** (`1,257.9 MB/s`) | **292.1 ms** (`1,752.6 MB/s`) | Расп. **3.14×** · Тест **3.91×** vs `7z` (`1,278.0 / 1,141.0 ms`) |
+| **Поток 512 МиБ** | Внешн. `.zip` (`7z`, спекул. паралл.) | — | **576.8 ms** (`887.7 MB/s`) | **297.5 ms** (`1,721.1 MB/s`) | Расп. **2.20×** · Тест **3.82×** vs `7z` (`1,268.3 / 1,135.4 ms`) |
+| **Поток 512 МиБ** | `BLAKE3` / `SHA-256` / `CRC-32` | **159.9 / 300.9 / 148.8 ms** | **3,201.1 / 1,701.4 / 3,441.1 MB/s** | — | — |
+
+> **Честный баланс:** FastZIP нацелен на многопоточную пропускную способность и быструю распаковку. В режиме `normal` **7-Zip 26.06** сжимает чуть плотнее (`23.40%` vs `25.40%` у `.7z` на `Silesia Dir`, `30.97%` vs `33.02%` у `.zip`), а `TAR.XZ` (`23.50%`) идёт вровень. На одиночном файле специализированные CLI `zstd -T0` и `lz4` сжимают быстрее (и `lz4` быстрее распаковывает один `.lz4` на NVMe под Windows), зато FastZIP лидирует в многопоточном `.zip`, спекулятивной распаковке внешних `.gz`/`.zip`, `.7z`/`.tar.xz`/`.tar.bz2` и тысячах мелких файлов.
+
+### 2. Кроссплатформенный CI в GitHub Actions (`Linux` · `macOS` · `Windows`)
+
+Публичный прогон [`48333146829`](https://github.com/cccccyccccc/fastZIP/actions/runs/48333146829) против **7-Zip 26.06**, **zstd v1.6.0**, **lz4 v1.10.0 / v1.11.1**, **pigz 2.8** и **gzip**:
+
+| Нагрузка | Задача (`normal`, если не указано) | Linux x86_64 (4T) | macOS arm64 (3T) | Windows AMD64 (4T) |
+| :--- | :--- | ---: | ---: | ---: |
+| **Silesia Dir** (202,12 МиБ) | Сжатие `ZIP` | **940.0 ms** (`8.49×` 7z) | **1,805.9 ms** (`5.88×` 7z) | **789.2 ms** (`9.09×` 7z) |
+| **Silesia Dir** (202,12 МиБ) | Распаковка `ZIP` | **125.7 ms** (`1,608.2 MB/s`, `6.52×` 7z) | **329.3 ms** (`613.8 MB/s`, `3.21×` 7z) | **168.3 ms** (`1,200.8 MB/s`, `4.88×` 7z) |
+| **Silesia Dir** (202,12 МиБ) | Внешн. `ZIP` (`7z`) Распак. | **133.2 ms** (`1,517.2 MB/s`, `6.15×` 7z) | **203.0 ms** (`995.5 MB/s`, `5.20×` 7z) | **198.4 ms** (`1,018.9 MB/s`, `4.14×` 7z) |
+| **Silesia Dir** (202,12 МиБ) | `TAR.ZST (fastest)` / `TAR.LZ4` | **2,186.7 / 2,126.5 MB/s** | **1,657.3 / 1,300.2 MB/s** | **1,205.5 / 1,590.4 MB/s** |
+| **`silesia.tar`** (202,15 МиБ) | Внешн. `.gz` (`7z`) Распак. | **300.4 ms** (`1.96×` pigz · `2.73×` 7z) | 557.2 ms (`1.20×` pigz · `1.68×` 7z · `0.96×` Apple gzip) | **306.6 ms** (`2.42×` 7z · `2.44×` gzip) |
+| **`silesia.tar`** (202,15 МиБ) | `ZST (fastest)` vs `zstd -T0 -1` | **82.4 ms** (`2,453.6 MB/s`, `2.23×` zstd) | **121.5 ms** (`1,663.3 MB/s`, `2.09×` zstd) | **153.0 ms** (`1,321.0 MB/s`, `1.03×` zstd) |
+| **`silesia.tar`** (202,15 МиБ) | `LZ4 (normal)` vs `lz4 -9` | **48.9 ms** (`4,132.4 MB/s`, `1.99×` lz4) | **100.5 ms** (`2,011.5 MB/s`, `2.30×` lz4) | 101.4 ms (`1,993.6 MB/s`, `0.96×` lz4) |
+| **`enwik8`** (95,37 МиБ) | Распаковка `ZIP` | **77.6 ms** (`1,228.2 MB/s`, `6.33×` 7z) | **188.0 ms** (`507.4 MB/s`, `2.96×` 7z) | **78.1 ms** (`1,221.0 MB/s`, `5.60×` 7z) |
+| **`enwik8`** (95,37 МиБ) | Внешн. `.gz` (`7z`) Распак. | **171.1 ms** (`2.11×` pigz · `2.89×` 7z) | 218.0 ms (`1.37×` pigz · `2.59×` 7z · `0.96×` Apple gzip) | **173.8 ms** (`2.57×` 7z · `2.36×` gzip) |
+| **2 000 мелких ф.** (8,21 МиБ) | Распаковка `ZIP` / `7Z` | **51.0 / 38.1 ms** (`1.61× / 1.80×` 7z) | **255.3 / 153.9 ms** (`1.30× / 2.07×` 7z) | **349.2 / 452.7 ms** (`2.13× / 2.49×` 7z) |
+
+<sub>Полные таблицы приведены в [разделе Benchmarks английского README](../README.md#benchmarks). Скрипт: [`tools/benchmark-frontier.py`](../tools/benchmark-frontier.py) · CI 3 ОС: [`.github/workflows/benchmark.yml`](../.github/workflows/benchmark.yml).</sub>
+
+---
 
 ## Поддерживаемые форматы
 
-| Формат | Расширение | Сжатие | Распаковка |
-|--------|------------|--------|------------|
-| ZIP | `.zip` | Да | Да |
-| 7-Zip | `.7z` | Да | Да |
-| Tar | `.tar` | Да | Да |
-| Tar + Gzip | `.tar.gz` `.tgz` | Да | Да |
-| Tar + Bzip2 | `.tar.bz2` `.tbz2` | Да | Да |
-| Tar + XZ | `.tar.xz` `.txz` | Да | Да |
-| Tar + Zstd | `.tar.zst` `.tzst` | Да | Да |
-| Tar + LZ4 | `.tar.lz4` `.tlz4` | Да | Да |
-| Gzip | `.gz` | Да | Да |
-| Bzip2 | `.bz2` | Да | Да |
-| XZ | `.xz` | Да | Да |
-| Zstd | `.zst` | Да | Да |
-| LZ4 | `.lz4` | Да | Да |
-| RAR | `.rar` | Нет | Да (через `unrar.exe`) |
-| WIM | `.wim` | Нет | Только список |
-| ISO 9660 | `.iso` | Нет | Да |
+| Формат | Расширения | Сжатие | Распаковка | Пароль / Шифрование | Многотомность |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **ZIP** | `.zip` | Да | Да | Да (AES) | Да |
+| **7-Zip** | `.7z` | Да | Да | Да (AES + имена) | Да |
+| **Zstandard** | `.tar.zst`, `.tzst`, `.zst` | Да | Да | — | — |
+| **Gzip** | `.tar.gz`, `.tgz`, `.gz` | Да | Да | — | — |
+| **Bzip2** | `.tar.bz2`, `.tbz2`, `.bz2` | Да | Да | — | — |
+| **XZ** | `.tar.xz`, `.txz`, `.xz` | Да | Да | — | — |
+| **LZ4** | `.tar.lz4`, `.tlz4`, `.lz4` | Да | Да | — | — |
+| **Tar** | `.tar` | Да | Да | — | — |
+| **ISO 9660** | `.iso` | Нет | Да | — | — |
+| **WIM** | `.wim` | Нет | Список | — | — |
+| **RAR** | `.rar` | Нет | Да¹ | Да¹ | Да¹ |
 
-## Использование CLI
+> ¹ Распаковка RAR использует установленный в системе `unrar` / `rar`.
 
-Основной бинарный файл включает и GUI, и CLI.
+---
 
-### Просмотр архива
+## Скачивание и быстрый старт
 
-```powershell
-fastzip list archive.zip
-fastzip list archive.rar --password secret
-fastzip list - < archive.tar.gz --format tar.gz
+1. Скачайте установщик или портативную сборку для **Windows, macOS или Linux** со страницы [**GitHub Releases**](https://github.com/cccccyccccc/fastZIP/releases).
+2. Перетащите архив в окно для просмотра или распаковки, либо файлы и папки для сжатия.
+3. *(Опционально в Windows)* В **Настройках (`Ctrl+,`)** включите в 1 клик **Контекстное меню Windows** (права администратора не требуются), чтобы добавить **Умная распаковка** и **Сжать с FastZIP** в Проводник.
+
+| Клавиша | Действие |
+| :--- | :--- |
+| `Space` | Открыть / закрыть просмотр QuickLook |
+| `↑` / `↓` | Перемещение (обновляет QuickLook на лету) |
+| `Ctrl+K` | Открыть палитру команд |
+| `Ctrl+,` | Открыть настройки |
+
+<details>
+<summary>Краткая справка CLI (<code>fastzip-cli</code>)</summary>
+
+Для серверов, скриптов и замеров предусмотрен автономный бинарник `fastzip-cli` без GUI-зависимостей:
+
+```bash
+# Список файлов и проверка целостности
+fastzip-cli list archive.zip
+fastzip-cli test archive.7z --password secret
+
+# Умная распаковка (вкл. кодовые страницы) и расчёт хэшей
+fastzip-cli extract archive.zip -o ./output
+fastzip-cli extract legacy.zip -o ./output --codepage 866
+fastzip-cli checksum payload.bin --algo blake3
+
+# Многопоточное сжатие с шифрованием или словарём Zstd
+fastzip-cli compress ./folder -o output.zip
+fastzip-cli compress ./folder -o output.7z --level maximum --password secret --encrypt-file-names
+fastzip-cli compress ./folder -o backup.tar.zst --threads 16
+fastzip-cli train-dict ./logs -o logs.zdict
+fastzip-cli compress ./logs -o logs.tar.zst --zstd-dict logs.zdict
+
+# Встроенный бенчмарк кодеков
+fastzip-cli benchmark -o ./results
 ```
 
-### Распаковка
+</details>
 
-```powershell
-fastzip extract archive.zip -o ./output
-fastzip extract archive.7z --flat --password secret
-fastzip extract archive.zip --scan          # AMSI-сканирование
-fastzip extract archive.zip --codepage 932  # Имена в Shift-JIS
-```
+<details>
+<summary>Сборка из исходников</summary>
 
-### Сжатие
+Требуются **Rust** (Edition 2024), **Node.js 22+** и **pnpm 10+**.
 
-```powershell
-fastzip compress ./folder -o output.zip
-fastzip compress ./folder -o output.7z --level maximum
-fastzip compress ./folder -o output.zip --sfx            # SFX
-fastzip compress ./folder -o output.zip --volume 100M    # Тома
-fastzip compress ./folder -o output.7z --password secret --encrypt-file-names
-fastzip compress ./folder -o output.tar.zst --threads 4
-```
-
-### Проверка целостности
-
-```powershell
-fastzip test archive.zip
-fastzip test archive.7z --password secret
-```
-
-### Хеш / контрольная сумма
-
-```powershell
-fastzip checksum file.dat --algo sha256
-fastzip checksum file.dat --algo blake3
-fastzip checksum file.dat --algo crc32
-```
-
-### Бенчмарк
-
-```powershell
-fastzip benchmark -o ./results
-```
-
-### Прочие команды
-
-```powershell
-fastzip formats              # Список поддерживаемых расширений
-fastzip backends             # Статус бэкендов
-```
-
-
-## Сборка из исходников
-
-Требования: инструментарий Rust (edition 2024), Windows 10+.
-
-```powershell
+```bash
 git clone https://github.com/cccccyccccc/fastZIP.git
 cd fastZIP
-cargo build --release
+
+cd frontend && pnpm install --frozen-lockfile && pnpm build && cd ..
+cargo build --release --workspace
 ```
 
-Результаты сборки (`target/release/`):
-- `fastzip.exe` — основной GUI + CLI
-- `fastzip-cli.exe` — только CLI
-- `sfx-stub.exe` — SFX-заглушка
+Только CLI для серверов и контейнеров без GUI:
 
-## Архитектура
-
-```
-src/
-  archive/
-    mod.rs       — общие типы, конвейер сжатия/распаковки
-    native.rs    — нативный Rust-бэкенд
-    rar.rs       — адаптер RAR (внешний unrar.exe)
-    service.rs   — маршрутизация бэкендов
-    sfx.rs       — построитель SFX
-    test.rs      — проверка целостности
-    iso.rs       — читатель ISO 9660
-    wim.rs       — читатель метаданных WIM
-  bin/
-    fastzip-cli.rs  — облегчённый CLI
-    sfx-stub.rs     — SFX-заглушка
-  gui.rs          — нативный GUI на egui/eframe
-  amsi.rs         — интеграция Windows AMSI
-  benchmark.rs    — набор бенчмарков
-  hash.rs         — SHA-256 / BLAKE3 / CRC32
-  encoding.rs     — определение кодировок
-  localization.rs — локализация на 12 языков
-  settings.rs     — настройки INI + предустановки
+```bash
+cargo build --release --no-default-features --bin fastzip-cli
 ```
 
-## Лицензия
+</details>
 
-GPL-3.0
+## Участие и лицензия
+
+- **История изменений:** [CHANGELOG.md](../CHANGELOG.md)
+- **Участие в разработке:** [CONTRIBUTING.md](../CONTRIBUTING.md)
+- **Безопасность:** [SECURITY.md](../SECURITY.md)
+- **Лицензия:** [GNU General Public License v3.0](../LICENSE)

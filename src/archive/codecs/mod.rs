@@ -1,10 +1,13 @@
 pub(crate) mod bz2_parallel;
+pub(crate) mod deflate_optimal;
 pub(crate) mod deflate_rapid;
 pub(crate) mod deflate_turbo;
 pub(crate) mod lz4_native;
+pub(crate) mod solid_cluster;
 pub(crate) mod tar_mmap;
 pub(crate) mod xz_parallel;
 pub(crate) mod zopfli_zip;
+pub(crate) mod zstd_dict;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};

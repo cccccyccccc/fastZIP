@@ -352,11 +352,18 @@ impl ParallelFileSink {
         if data.is_empty() {
             return Ok(());
         }
-        write_all_at(&self.file, offset, data)?;
-        if self.large_output {
-            advise_dontneed_range(&self.file, offset, data.len() as u64);
+        #[cfg(target_os = "linux")]
+        {
+            return linux::write_chunk_uring(&self.file, offset, data, self.large_output);
         }
-        Ok(())
+        #[cfg(not(target_os = "linux"))]
+        {
+            write_all_at(&self.file, offset, data)?;
+            if self.large_output {
+                advise_dontneed_range(&self.file, offset, data.len() as u64);
+            }
+            Ok(())
+        }
     }
 
     pub(crate) fn into_file(self) -> File {

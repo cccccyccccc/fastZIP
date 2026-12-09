@@ -2855,6 +2855,23 @@ pub(crate) fn zstd_parallel_profile(level: i32, requested_threads: usize) -> (us
     }
 }
 
+fn build_zstd_bulk_compressor<'d>(
+    level: i32,
+    frame_bytes: usize,
+    dict: Option<&'d [u8]>,
+) -> io::Result<ZstdBulkCompressor<'d>> {
+    let mut comp = match dict {
+        Some(d) => ZstdBulkCompressor::with_dictionary(level, d)?,
+        None => ZstdBulkCompressor::new(level)?,
+    };
+    let _ = comp.include_checksum(true);
+    if frame_bytes >= 16 * 1024 * 1024 {
+        let _ = comp.long_distance_matching(true);
+    }
+    Ok(comp)
+}
+
+#[cfg(test)]
 pub(crate) fn compress_zstd_mmap_parallel<W: Write>(
     mmap: &[u8],
     writer: &mut W,
@@ -2863,9 +2880,28 @@ pub(crate) fn compress_zstd_mmap_parallel<W: Write>(
     progress: &mut impl FnMut(u64),
     should_cancel: &mut impl FnMut() -> bool,
 ) -> io::Result<()> {
+    compress_zstd_mmap_parallel_with_dict(
+        mmap,
+        writer,
+        level,
+        threads,
+        None,
+        progress,
+        should_cancel,
+    )
+}
+
+pub(crate) fn compress_zstd_mmap_parallel_with_dict<W: Write>(
+    mmap: &[u8],
+    writer: &mut W,
+    level: i32,
+    threads: usize,
+    dict: Option<&[u8]>,
+    progress: &mut impl FnMut(u64),
+    should_cancel: &mut impl FnMut() -> bool,
+) -> io::Result<()> {
     if mmap.is_empty() {
-        let mut comp = ZstdBulkCompressor::new(level)?;
-        let _ = comp.include_checksum(true);
+        let mut comp = build_zstd_bulk_compressor(level, 0, dict)?;
         let z = comp.compress(b"")?;
         writer.write_all(&z)?;
         return Ok(());
@@ -2889,14 +2925,7 @@ pub(crate) fn compress_zstd_mmap_parallel<W: Write>(
         worker_count,
         max_inflight,
         should_cancel,
-        || {
-            let mut comp = ZstdBulkCompressor::new(level)?;
-            let _ = comp.include_checksum(true);
-            if frame_bytes >= 16 * 1024 * 1024 {
-                let _ = comp.long_distance_matching(true);
-            }
-            Ok(comp)
-        },
+        || build_zstd_bulk_compressor(level, frame_bytes, dict),
         |comp, idx| {
             let start = idx * frame_bytes;
             let end = (start + frame_bytes).min(mmap.len());
@@ -2955,6 +2984,7 @@ pub(crate) struct ParallelZstdWriter<W: Write> {
     active_buf: Vec<u8>,
     finished: bool,
     first_error: Option<io::Error>,
+    dict: Option<Arc<Vec<u8>>>,
 
     queue: Arc<(Mutex<SharedZstdWriteQueue>, Condvar)>,
     cancel: Arc<AtomicBool>,
@@ -2965,7 +2995,17 @@ pub(crate) struct ParallelZstdWriter<W: Write> {
 }
 
 impl<W: Write> ParallelZstdWriter<W> {
+    #[cfg(test)]
     pub(crate) fn new(writer: W, level: i32, threads: usize) -> io::Result<Self> {
+        Self::new_with_dict(writer, level, threads, None)
+    }
+
+    pub(crate) fn new_with_dict(
+        writer: W,
+        level: i32,
+        threads: usize,
+        dict: Option<Arc<Vec<u8>>>,
+    ) -> io::Result<Self> {
         let (frame_bytes, worker_count) = zstd_parallel_profile(level, threads);
         let max_inflight = worker_count.saturating_mul(2).max(2);
         let comp_pool = Arc::new(FrameBufPool::new(
@@ -2989,8 +3029,17 @@ impl<W: Write> ParallelZstdWriter<W> {
             let cancel = Arc::clone(&cancel);
             let result_tx = result_tx.clone();
             let comp_pool = Arc::clone(&comp_pool);
+            let dict = dict.clone();
             workers.push(thread::spawn(move || {
-                zstd_write_worker_loop(level, frame_bytes, queue, cancel, result_tx, comp_pool);
+                zstd_write_worker_loop(
+                    level,
+                    frame_bytes,
+                    dict,
+                    queue,
+                    cancel,
+                    result_tx,
+                    comp_pool,
+                );
             }));
         }
 
@@ -3007,6 +3056,7 @@ impl<W: Write> ParallelZstdWriter<W> {
             active_buf: Vec::with_capacity(frame_bytes),
             finished: false,
             first_error: None,
+            dict,
             queue,
             cancel,
             result_rx,
@@ -3155,9 +3205,14 @@ impl<W: Write> ParallelZstdWriter<W> {
             }
 
             if self.next_write_index == 0 {
-                let mut comp = ZstdBulkCompressor::new(self.level)?;
-                let _ = comp.include_checksum(true);
-                let empty_frame = comp.compress(&[])?;
+                let empty_frame = {
+                    let mut comp = build_zstd_bulk_compressor(
+                        self.level,
+                        0,
+                        self.dict.as_deref().map(|v| v.as_slice()),
+                    )?;
+                    comp.compress(&[])?
+                };
                 self.inner_mut()?.write_all(&empty_frame)?;
             }
 
@@ -3212,25 +3267,22 @@ impl<W: Write> Write for ParallelZstdWriter<W> {
 fn zstd_write_worker_loop(
     level: i32,
     frame_bytes: usize,
+    dict: Option<Arc<Vec<u8>>>,
     queue: Arc<(Mutex<SharedZstdWriteQueue>, Condvar)>,
     cancel: Arc<AtomicBool>,
     result_tx: mpsc::Sender<io::Result<ZstdWriteResult>>,
     comp_pool: Arc<FrameBufPool>,
 ) {
-    let mut compressor = match ZstdBulkCompressor::new(level) {
-        Ok(mut comp) => {
-            let _ = comp.include_checksum(true);
-            if frame_bytes >= 16 * 1024 * 1024 {
-                let _ = comp.long_distance_matching(true);
+    let mut compressor =
+        match build_zstd_bulk_compressor(level, frame_bytes, dict.as_deref().map(|v| v.as_slice()))
+        {
+            Ok(comp) => comp,
+            Err(err) => {
+                cancel.store(true, Ordering::Relaxed);
+                let _ = result_tx.send(Err(err));
+                return;
             }
-            comp
-        }
-        Err(err) => {
-            cancel.store(true, Ordering::Relaxed);
-            let _ = result_tx.send(Err(err));
-            return;
-        }
-    };
+        };
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -3339,9 +3391,19 @@ fn parse_zstd_frame_spans(slice: &[u8]) -> Option<Vec<ZstdFrameSpan>> {
     (frames.len() >= 2).then_some(frames)
 }
 
+#[cfg(test)]
 pub(crate) fn try_extract_zstd_mmap_parallel(
     mmap: &[u8],
     destination: &Path,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Option<io::Result<u64>> {
+    try_extract_zstd_mmap_parallel_with_dict(mmap, destination, None, should_cancel)
+}
+
+pub(crate) fn try_extract_zstd_mmap_parallel_with_dict(
+    mmap: &[u8],
+    destination: &Path,
+    dict: Option<&[u8]>,
     should_cancel: &mut impl FnMut() -> bool,
 ) -> Option<io::Result<u64>> {
     let frames = parse_zstd_frame_spans(mmap)?;
@@ -3373,39 +3435,73 @@ pub(crate) fn try_extract_zstd_mmap_parallel(
             cursor += span.uncomp_len as u64;
         }
 
-        let decode_res: io::Result<()> = offsets.into_par_iter().try_for_each(|(span, out_off)| {
-            super::platform::configure_worker_thread();
-            if span.uncomp_len == 0 {
-                return Ok(());
-            }
-            thread_local! {
-                static ZSTD_SINK_CTX: RefCell<Option<(ZstdBulkDecompressor<'static>, Vec<u8>)>> =
-                    const { RefCell::new(None) };
-            }
-            ZSTD_SINK_CTX.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some((ZstdBulkDecompressor::new()?, Vec::new()));
+        let decode_res: io::Result<()> = if let Some(dict_bytes) = dict {
+            offsets.into_par_iter().try_for_each_init(
+                || ZstdBulkDecompressor::with_dictionary(dict_bytes).map(|d| (d, Vec::new())),
+                |slot_res, (span, out_off)| {
+                    super::platform::configure_worker_thread();
+                    if span.uncomp_len == 0 {
+                        return Ok(());
+                    }
+                    let (dec, buf) = match slot_res {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            return Err(io::Error::new(err.kind(), err.to_string()));
+                        }
+                    };
+                    buf.clear();
+                    if buf.capacity() < span.uncomp_len {
+                        buf.reserve(span.uncomp_len);
+                    }
+                    let src = &mmap[span.offset..span.offset + span.comp_len];
+                    let written = dec.decompress_to_buffer(src, buf)?;
+                    if written != span.uncomp_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "ZSTD frame decompressed size mismatch: expected {}, got {written}",
+                                span.uncomp_len
+                            ),
+                        ));
+                    }
+                    sink.write_chunk(out_off, &buf[..written])
+                },
+            )
+        } else {
+            offsets.into_par_iter().try_for_each(|(span, out_off)| {
+                super::platform::configure_worker_thread();
+                if span.uncomp_len == 0 {
+                    return Ok(());
                 }
-                let (dec, buf) = slot.as_mut().expect("zstd context initialized");
-                buf.clear();
-                if buf.capacity() < span.uncomp_len {
-                    buf.reserve(span.uncomp_len);
+                thread_local! {
+                    static ZSTD_SINK_CTX: RefCell<Option<(ZstdBulkDecompressor<'static>, Vec<u8>)>> =
+                        const { RefCell::new(None) };
                 }
-                let src = &mmap[span.offset..span.offset + span.comp_len];
-                let written = dec.decompress_to_buffer(src, buf)?;
-                if written != span.uncomp_len {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "ZSTD frame decompressed size mismatch: expected {}, got {written}",
-                            span.uncomp_len
-                        ),
-                    ));
-                }
-                sink.write_chunk(out_off, &buf[..written])
+                ZSTD_SINK_CTX.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some((ZstdBulkDecompressor::new()?, Vec::new()));
+                    }
+                    let (dec, buf) = slot.as_mut().expect("zstd context initialized");
+                    buf.clear();
+                    if buf.capacity() < span.uncomp_len {
+                        buf.reserve(span.uncomp_len);
+                    }
+                    let src = &mmap[span.offset..span.offset + span.comp_len];
+                    let written = dec.decompress_to_buffer(src, buf)?;
+                    if written != span.uncomp_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "ZSTD frame decompressed size mismatch: expected {}, got {written}",
+                                span.uncomp_len
+                            ),
+                        ));
+                    }
+                    sink.write_chunk(out_off, &buf[..written])
+                })
             })
-        });
+        };
 
         drop(sink);
 
@@ -3457,38 +3553,67 @@ pub(crate) fn try_extract_zstd_mmap_parallel(
             rest = next;
         }
 
-        let decode_res: io::Result<()> = work.into_par_iter().try_for_each(|(span, dst)| {
-            thread_local! {
-                static ZSTD_DECOMP: RefCell<Option<ZstdBulkDecompressor<'static>>> =
-                    const { RefCell::new(None) };
-            }
-            if span.uncomp_len == 0 {
-                return Ok(());
-            }
-            ZSTD_DECOMP.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                let dec = match slot.as_mut() {
-                    Some(d) => d,
-                    None => {
-                        let d = ZstdBulkDecompressor::new()?;
-                        *slot = Some(d);
-                        slot.as_mut().expect("decompressor initialized")
+        let decode_res: io::Result<()> = if let Some(dict_bytes) = dict {
+            work.into_par_iter().try_for_each_init(
+                || ZstdBulkDecompressor::with_dictionary(dict_bytes),
+                |dec_res, (span, dst)| {
+                    if span.uncomp_len == 0 {
+                        return Ok(());
                     }
-                };
-                let src = &mmap[span.offset..span.offset + span.comp_len];
-                let written = dec.decompress_to_buffer(src, dst)?;
-                if written != span.uncomp_len {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "ZSTD frame decompressed size mismatch: expected {}, got {written}",
-                            span.uncomp_len
-                        ),
-                    ));
+                    let dec = match dec_res {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return Err(io::Error::new(err.kind(), err.to_string()));
+                        }
+                    };
+                    let src = &mmap[span.offset..span.offset + span.comp_len];
+                    let written = dec.decompress_to_buffer(src, dst)?;
+                    if written != span.uncomp_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "ZSTD frame decompressed size mismatch: expected {}, got {written}",
+                                span.uncomp_len
+                            ),
+                        ));
+                    }
+                    Ok(())
+                },
+            )
+        } else {
+            work.into_par_iter().try_for_each(|(span, dst)| {
+                thread_local! {
+                    static ZSTD_DECOMP: RefCell<Option<ZstdBulkDecompressor<'static>>> =
+                        const { RefCell::new(None) };
                 }
-                Ok(())
+                if span.uncomp_len == 0 {
+                    return Ok(());
+                }
+                ZSTD_DECOMP.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    let dec = match slot.as_mut() {
+                        Some(d) => d,
+                        None => {
+                            let d = ZstdBulkDecompressor::new()?;
+                            *slot = Some(d);
+                            slot.as_mut().expect("decompressor initialized")
+                        }
+                    };
+                    let src = &mmap[span.offset..span.offset + span.comp_len];
+                    let written = dec.decompress_to_buffer(src, dst)?;
+                    if written != span.uncomp_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "ZSTD frame decompressed size mismatch: expected {}, got {written}",
+                                span.uncomp_len
+                            ),
+                        ));
+                    }
+                    Ok(())
+                })
             })
-        });
+        };
 
         drop(out_mmap);
         drop(out_file);
@@ -3508,40 +3633,81 @@ pub(crate) fn try_extract_zstd_mmap_parallel(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn try_test_zstd_mmap_parallel(mmap: &[u8]) -> Option<io::Result<u64>> {
+    try_test_zstd_mmap_parallel_with_dict(mmap, None)
+}
+
+pub(crate) fn try_test_zstd_mmap_parallel_with_dict(
+    mmap: &[u8],
+    dict: Option<&[u8]>,
+) -> Option<io::Result<u64>> {
     let frames = parse_zstd_frame_spans(mmap)?;
-    let total_res: io::Result<u64> = frames
-        .par_iter()
-        .map(|span| -> io::Result<u64> {
-            thread_local! {
-                static ZSTD_TEST_CTX: RefCell<Option<(ZstdBulkDecompressor<'static>, Vec<u8>)>> =
-                    const { RefCell::new(None) };
-            }
-            ZSTD_TEST_CTX.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some((ZstdBulkDecompressor::new()?, Vec::new()));
+    let total_res: io::Result<u64> = if let Some(dict_bytes) = dict {
+        frames
+            .par_iter()
+            .map_init(
+                || ZstdBulkDecompressor::with_dictionary(dict_bytes).map(|d| (d, Vec::new())),
+                |slot_res, span| -> io::Result<u64> {
+                    let (dec, buf) = match slot_res {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            return Err(io::Error::new(err.kind(), err.to_string()));
+                        }
+                    };
+                    buf.clear();
+                    if buf.capacity() < span.uncomp_len {
+                        buf.reserve(span.uncomp_len);
+                    }
+                    let src = &mmap[span.offset..span.offset + span.comp_len];
+                    let written = dec.decompress_to_buffer(src, buf)?;
+                    if written != span.uncomp_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "ZSTD frame decompressed size mismatch: expected {}, got {written}",
+                                span.uncomp_len
+                            ),
+                        ));
+                    }
+                    Ok(written as u64)
+                },
+            )
+            .try_reduce(|| 0u64, |a, b| Ok(a + b))
+    } else {
+        frames
+            .par_iter()
+            .map(|span| -> io::Result<u64> {
+                thread_local! {
+                    static ZSTD_TEST_CTX: RefCell<Option<(ZstdBulkDecompressor<'static>, Vec<u8>)>> =
+                        const { RefCell::new(None) };
                 }
-                let (dec, buf) = slot.as_mut().expect("zstd context initialized");
-                buf.clear();
-                if buf.capacity() < span.uncomp_len {
-                    buf.reserve(span.uncomp_len);
-                }
-                let src = &mmap[span.offset..span.offset + span.comp_len];
-                let written = dec.decompress_to_buffer(src, buf)?;
-                if written != span.uncomp_len {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "ZSTD frame decompressed size mismatch: expected {}, got {written}",
-                            span.uncomp_len
-                        ),
-                    ));
-                }
-                Ok(written as u64)
+                ZSTD_TEST_CTX.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some((ZstdBulkDecompressor::new()?, Vec::new()));
+                    }
+                    let (dec, buf) = slot.as_mut().expect("zstd context initialized");
+                    buf.clear();
+                    if buf.capacity() < span.uncomp_len {
+                        buf.reserve(span.uncomp_len);
+                    }
+                    let src = &mmap[span.offset..span.offset + span.comp_len];
+                    let written = dec.decompress_to_buffer(src, buf)?;
+                    if written != span.uncomp_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "ZSTD frame decompressed size mismatch: expected {}, got {written}",
+                                span.uncomp_len
+                            ),
+                        ));
+                    }
+                    Ok(written as u64)
+                })
             })
-        })
-        .try_reduce(|| 0u64, |a, b| Ok(a + b));
+            .try_reduce(|| 0u64, |a, b| Ok(a + b))
+    };
     Some(total_res)
 }
 
@@ -3995,7 +4161,16 @@ pub(crate) fn try_test_lz4_mmap_parallel(mmap: &[u8]) -> Option<io::Result<u64>>
 }
 
 impl ParallelZstdReader {
+    #[cfg(test)]
     pub(crate) fn try_from_mmap(mmap: Arc<Mmap>, threads: usize) -> Option<Self> {
+        Self::try_from_mmap_with_dict(mmap, threads, None)
+    }
+
+    pub(crate) fn try_from_mmap_with_dict(
+        mmap: Arc<Mmap>,
+        threads: usize,
+        dict: Option<Arc<Vec<u8>>>,
+    ) -> Option<Self> {
         let frames = parse_zstd_frame_spans(&mmap[..])?;
 
         let worker_count = threads.clamp(1, 32).min(frames.len());
@@ -4026,8 +4201,9 @@ impl ParallelZstdReader {
             let queue = Arc::clone(&queue);
             let cancel = Arc::clone(&cancel);
             let result_tx = result_tx.clone();
+            let dict = dict.clone();
             workers.push(thread::spawn(move || {
-                zstd_decode_worker_loop(mmap, frames, queue, cancel, result_tx);
+                zstd_decode_worker_loop(mmap, frames, dict, queue, cancel, result_tx);
             }));
         }
 
@@ -4174,11 +4350,16 @@ impl Drop for ParallelZstdReader {
 fn zstd_decode_worker_loop(
     mmap: Arc<Mmap>,
     frames: Arc<Vec<ZstdFrameSpan>>,
+    dict: Option<Arc<Vec<u8>>>,
     queue: Arc<(Mutex<SharedZstdDecodeQueue>, Condvar)>,
     cancel: Arc<AtomicBool>,
     result_tx: mpsc::Sender<io::Result<(usize, Vec<u8>)>>,
 ) {
-    let mut decompressor = match ZstdBulkDecompressor::new() {
+    let decompressor = match dict.as_deref() {
+        Some(d) => ZstdBulkDecompressor::with_dictionary(d),
+        None => ZstdBulkDecompressor::new(),
+    };
+    let mut decompressor = match decompressor {
         Ok(dec) => dec,
         Err(err) => {
             cancel.store(true, Ordering::Relaxed);

@@ -91,6 +91,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         password: None,
         filename_encoding: FilenameEncoding::Utf8,
         scan_files: false,
+        zstd_dict: None,
     };
 
     service.extract_archive_with_progress_and_cancel_with_plan(

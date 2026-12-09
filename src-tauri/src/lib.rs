@@ -3,8 +3,7 @@ use std::path::PathBuf;
 use fastzip::archive::{ArchiveFormat, CompressionFormat};
 use fastzip::tauri_commands::archive_commands::LaunchIntent;
 use fastzip::tauri_commands::{
-    archive_commands, benchmark_commands, file_manager_commands, hash_commands, settings_commands,
-    update_commands,
+    archive_commands, file_manager_commands, hash_commands, settings_commands, update_commands,
 };
 
 fn parse_launch_intent_from_args<I, S>(args: I) -> Option<LaunchIntent>
@@ -121,7 +120,6 @@ pub fn run() {
             archive_commands::inspect_archive,
             archive_commands::list_archive,
             archive_commands::test_archive,
-            archive_commands::diff_archives,
             archive_commands::preview_archive_entry,
             archive_commands::get_suggested_output_dir,
             archive_commands::get_backend_statuses,
@@ -148,17 +146,10 @@ pub fn run() {
             settings_commands::encode_preset_value,
             settings_commands::decode_preset_value,
             settings_commands::get_translations,
-            hash_commands::calculate_checksum,
             hash_commands::calculate_all_checksums,
             update_commands::check_for_updates,
-            benchmark_commands::run_benchmark,
-            benchmark_commands::start_benchmark,
-            file_manager_commands::list_directory,
-            file_manager_commands::get_file_info,
-            file_manager_commands::get_quick_places,
             file_manager_commands::stat_paths,
             file_manager_commands::reveal_in_explorer,
-            file_manager_commands::open_in_default_app,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FastZIP");

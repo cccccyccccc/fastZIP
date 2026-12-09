@@ -294,6 +294,7 @@ where
             split_volume_size: None,
             sfx: false,
             modern_7z: false,
+            zstd_dict: None,
         };
 
         let started = Instant::now();

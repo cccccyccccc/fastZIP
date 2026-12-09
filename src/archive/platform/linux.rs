@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
@@ -481,4 +482,193 @@ impl SmallFileBatchWriter {
 
         self.write_sequential_fallback(&fallback_items)
     }
+}
+
+struct ThreadWriteRing {
+    ring: Option<IoUring>,
+    disabled: bool,
+}
+
+thread_local! {
+    static LARGE_WRITE_RING: RefCell<ThreadWriteRing> = const {
+        RefCell::new(ThreadWriteRing {
+            ring: None,
+            disabled: false,
+        })
+    };
+}
+
+#[inline]
+fn write_chunk_fallback(file: &File, offset: u64, data: &[u8], drop_cache: bool) -> io::Result<()> {
+    write_all_at(file, offset, data)?;
+    if drop_cache {
+        advise_dontneed_range(file, offset, data.len() as u64);
+    }
+    Ok(())
+}
+
+pub(crate) fn write_chunk_uring(
+    file: &File,
+    offset: u64,
+    data: &[u8],
+    drop_cache: bool,
+) -> io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+
+    const URING_MIN_BYTES: usize = 256 * 1024;
+    const URING_SEG_BYTES: usize = 1024 * 1024;
+    const URING_MAX_BATCH_SEGS: usize = 16;
+
+    if data.len() < URING_MIN_BYTES {
+        return write_chunk_fallback(file, offset, data, drop_cache);
+    }
+
+    LARGE_WRITE_RING.with(|cell| -> io::Result<()> {
+        let mut state = cell.borrow_mut();
+        if state.disabled {
+            return write_chunk_fallback(file, offset, data, drop_cache);
+        }
+        if state.ring.is_none() {
+            match IoUring::new(64) {
+                Ok(ring) => state.ring = Some(ring),
+                Err(_) => {
+                    state.disabled = true;
+                    return write_chunk_fallback(file, offset, data, drop_cache);
+                }
+            }
+        }
+
+        let fd = types::Fd(file.as_raw_fd());
+        let mut batch_start = 0usize;
+
+        while batch_start < data.len() {
+            let remaining = data.len() - batch_start;
+            let seg_count = remaining
+                .div_ceil(URING_SEG_BYTES)
+                .min(URING_MAX_BATCH_SEGS);
+            let mut written = [0usize; URING_MAX_BATCH_SEGS];
+            let mut expected_cqes = 0usize;
+            let mut submit_err: Option<io::Error> = None;
+            let mut disable_ring = false;
+            let mut hard_err: Option<io::Error> = None;
+
+            {
+                let ring = state.ring.as_mut().expect("io_uring initialized");
+                {
+                    let mut sq = ring.submission();
+                    for i in 0..seg_count {
+                        let seg_start = batch_start + i * URING_SEG_BYTES;
+                        let seg_end = (seg_start + URING_SEG_BYTES).min(data.len());
+                        let seg = &data[seg_start..seg_end];
+                        let seg_offset = offset + seg_start as u64;
+
+                        let mut write_sqe = opcode::Write::new(fd, seg.as_ptr(), seg.len() as u32)
+                            .offset(seg_offset)
+                            .build()
+                            .user_data((i as u64) << 1);
+                        if drop_cache {
+                            write_sqe = write_sqe.flags(squeue::Flags::IO_LINK);
+                        }
+                        unsafe {
+                            let _ = sq.push(&write_sqe);
+                        }
+                        expected_cqes += 1;
+
+                        if drop_cache {
+                            let fadvise_sqe = opcode::Fadvise::new(
+                                fd,
+                                seg.len() as libc::off_t,
+                                libc::POSIX_FADV_DONTNEED,
+                            )
+                            .offset(seg_offset)
+                            .build()
+                            .user_data(((i as u64) << 1) | 1);
+                            unsafe {
+                                let _ = sq.push(&fadvise_sqe);
+                            }
+                            expected_cqes += 1;
+                        }
+                    }
+                }
+
+                if let Err(err) = ring.submit_and_wait(expected_cqes) {
+                    submit_err = Some(err);
+                } else {
+                    for cqe in ring.completion() {
+                        let tag = cqe.user_data();
+                        let idx = (tag >> 1) as usize;
+                        let is_fadvise = (tag & 1) != 0;
+                        let res = cqe.result();
+                        if idx < seg_count && !is_fadvise {
+                            if res < 0 {
+                                let code = -res;
+                                if matches!(
+                                    code,
+                                    libc::ENOSYS | libc::EPERM | libc::EACCES | libc::EOPNOTSUPP
+                                ) {
+                                    disable_ring = true;
+                                } else if hard_err.is_none() {
+                                    hard_err = Some(io::Error::from_raw_os_error(code));
+                                }
+                            } else {
+                                written[idx] = res as usize;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(err) = submit_err {
+                state.ring = None;
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::EOPNOTSUPP)
+                ) {
+                    state.disabled = true;
+                    return write_chunk_fallback(
+                        file,
+                        offset + batch_start as u64,
+                        &data[batch_start..],
+                        drop_cache,
+                    );
+                }
+                return Err(err);
+            }
+
+            if disable_ring {
+                state.disabled = true;
+                state.ring = None;
+                return write_chunk_fallback(
+                    file,
+                    offset + batch_start as u64,
+                    &data[batch_start..],
+                    drop_cache,
+                );
+            }
+
+            if let Some(err) = hard_err {
+                return Err(err);
+            }
+
+            for i in 0..seg_count {
+                let seg_start = batch_start + i * URING_SEG_BYTES;
+                let seg_end = (seg_start + URING_SEG_BYTES).min(data.len());
+                let seg = &data[seg_start..seg_end];
+                let seg_offset = offset + seg_start as u64;
+                let done = written[i].min(seg.len());
+                if done < seg.len() {
+                    write_all_at(file, seg_offset + done as u64, &seg[done..])?;
+                    if drop_cache {
+                        advise_dontneed_range(file, seg_offset, seg.len() as u64);
+                    }
+                }
+            }
+
+            batch_start += seg_count * URING_SEG_BYTES;
+        }
+
+        Ok(())
+    })
 }

@@ -54,33 +54,6 @@ pub fn list_wim(path: &Path) -> Result<Vec<ArchiveEntry>> {
     Ok(entries)
 }
 
-/// Inspect a WIM archive for basic metadata.
-#[allow(dead_code)]
-pub fn inspect_wim(path: &Path) -> Result<WimInspection> {
-    let mut parser = wim_parser::WimParser::new(path)
-        .with_context(|| format!("Failed to open WIM file: {}", path.display()))?;
-    parser
-        .parse_full()
-        .with_context(|| format!("Failed to parse WIM file: {}", path.display()))?;
-
-    let images = parser.get_images().to_vec();
-    let windows_info = parser.get_windows_info();
-
-    Ok(WimInspection {
-        image_count: images.len(),
-        images,
-        windows_info,
-    })
-}
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct WimInspection {
-    pub image_count: usize,
-    pub images: Vec<wim_parser::ImageInfo>,
-    pub windows_info: Option<wim_parser::WindowsInfo>,
-}
-
 /// WIM extraction is not supported — wim-parser only parses metadata.
 /// Full WIM extraction requires LZX/XPRESS decompression and
 /// file system traversal which is beyond the current scope.

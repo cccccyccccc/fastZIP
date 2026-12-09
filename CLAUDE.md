@@ -1,97 +1,69 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance when working in the FastZIP repository.
 
-## Build and test commands
+## Build and Test Commands
 
 ```powershell
-cargo build                  # debug build (workspace: lib + CLI + Tauri)
-cargo build --release        # release build
-cargo test --workspace       # run all unit tests
-cargo fmt -- --check         # verify formatting
-cargo bench                  # run criterion benchmarks
+cargo build                                  # debug workspace build (lib + CLI + SFX stub + Tauri)
+cargo test --workspace                       # run all workspace unit tests
+cargo fmt -- --check                         # verify formatting
+cargo check --no-default-features --bin fastzip-cli
+cargo check --benches --no-default-features
 
 # Frontend
 cd frontend
-pnpm install                 # install deps
-pnpm build                   # tsc + vite build
-pnpm dev                     # Vite dev server at :1420
+pnpm install --frozen-lockfile               # install deps
+pnpm build                                   # tsc + vite build
+pnpm dev                                     # Vite dev server at :1420
 
-# Tauri (runs dev server + native window)
-cargo tauri dev              # interactive dev mode (or: cargo run -p fastzip-tauri --no-default-features)
-cargo tauri build            # release + platform bundle (or: cargo build --release -p fastzip-tauri; embeds frontend/dist via custom-protocol)
+# Tauri Desktop GUI (embeds frontend/dist in release)
+cargo tauri dev
+cargo build --release -p fastzip-tauri --bin fastzip
 
-# CLI (slim binary, no GUI deps)
-cargo run --bin fastzip-cli -- list <archive>
-cargo run --bin fastzip-cli -- extract <archive> -o <dir>
-cargo run --bin fastzip-cli -- compress <input> -o <output>
+# Slim CLI (no Tauri/GUI deps)
+cargo build --release --no-default-features --bin fastzip-cli
+cargo run --no-default-features --bin fastzip-cli -- extract <archive> -o <dir>
+cargo run --no-default-features --bin fastzip-cli -- compress <input> -o <output>
 
-.\run-fastzip.bat            # build release + launch GUI with auto-cleanup
+# Local PGO & Benchmark Suite
+powershell -File tools/build-pgo.ps1
+python tools/benchmark-frontier.py --download-official --suites silesia,enwik8,small2000,stream512
 ```
 
-The project compiles with Rust edition 2024. Workspace members: `.` (lib + CLI + SFX stub), `src-tauri` (Tauri GUI binary).
+Workspace edition is Rust 2024. Members: `.` (`fastzip` lib, `fastzip-cli`, `sfx-stub`) and `src-tauri` (`fastzip-tauri-lib` + `fastzip` GUI binary). Both `fastzip-cli` and `sfx-stub` import `fastzip::` directly.
 
 ## Architecture
 
-FastZIP is an archive extraction/compression tool with a Tauri v2 GUI (React + TypeScript) and a CLI (clap). The core archive logic is cross-platform; the app targets Windows primarily.
+### Core Engine (`src/`)
 
-### Crate layout
-
-- **`src/lib.rs`** — modules: `archive`, `tauri_commands`, `localization`, `settings`, `encoding`, `hash`, `update`, `benchmark`, `amsi`, `serde_helpers`
-- **`src-tauri/`** — Tauri v2 GUI binary (`[[bin]] name = "fastzip"`). Uses `tauri::command` invoke handler. Plugins: dialog, shell.
-- **`src/bin/fastzip-cli.rs`** — Slim CLI binary (clap). Reuses `archive/mod.rs` via `#[path]` to avoid linking Tauri.
+- **`src/lib.rs`** — Core modules: `archive`, `tauri_commands` (`gui` feature), `localization`, `settings`, `encoding`, `hash`, `update`, `benchmark`, `amsi`, `serde_helpers`.
+- **`src/bin/fastzip-cli.rs`** — Slim CLI (`clap` derive) supporting `test`, `list`, `extract`, `compress`, `train-dict`, `formats`, `backends`, `checksum`, and `benchmark`.
 - **`src/bin/sfx-stub.rs`** — Self-extracting archive stub.
-- **`frontend/`** — React 18 + TypeScript + Vite + Tailwind CSS. Zustand state management.
 
-### Tauri commands (`src/tauri_commands/`)
+### Archive Pipeline (`src/archive/`)
 
-- **`archive_commands.rs`** — `take_launch_intent`, `get_system_info`, `inspect_archive`, `list_archive`, `test_archive`, `diff_archives`, `preview_archive_entry`, `get_suggested_output_dir`, `start_extract`, `start_compress`, `cancel_archive_task`, `get_backend_statuses`. Extract/compress run in `thread::spawn` + emit cumulative `task-progress` (with ETA)/`task-completed` (with report stats)/`task-failed`/`task-canceled` events.
-- **`settings_commands.rs`** — Language, theme, autostart, auto-update, `get_app_preferences`/`set_app_preferences`, presets CRUD (`decode_preset_value`), `get_translations`.
-- **`hash_commands.rs`** — Async `calculate_checksum`, single-pass `calculate_all_checksums`.
-- **`update_commands.rs`** — Async `check_for_updates`.
-- **`file_manager_commands.rs`** — Async `list_directory`, `get_file_info`, `get_quick_places`, `stat_paths`, `reveal_in_explorer`, `open_in_default_app`.
-- **`benchmark_commands.rs`** — Async `run_benchmark` and cancellable streaming `start_benchmark`.
-- **`mod.rs`** — Global `TASK_REGISTRY` (OnceLock<Mutex<HashMap<u64, Arc<AtomicBool>>>>) for cancellation.
+- **`mod.rs`** — Core options/types, zero-copy `mmap` + `libdeflater`/`deflate_turbo`/`deflate_optimal`/`zopfli_zip` parallel ZIP pipelines, `sevenz-turbo` ASM 7Z encoding/decoding with MIH/SimHash solid clustering, statistical Shannon-entropy multi-stride `Delta` detection, PE/ELF/Mach-O executable filters (`BCJ2`, optional `modern_7z` ARM64/RISC-V), Zstd LDM + dictionary encoding, atomic/rollback output commit, and TAR pipelines.
+- **`platform/`** — OS-specific I/O & CPU topology (`windows.rs`, `linux.rs`, `macos.rs`, `mod.rs`): Windows `\\?\` paths, `SetFileInformationByHandle` preallocation, `DeferredFileCloser`, and `MmapMut`; Linux `io_uring` small-file `SmallFileBatchWriter` (`OpenAt -> Write -> Close`), `io_uring` large-file `write_chunk_uring` (`Write -> Fadvise`), `DirFdCache`, `copy_file_range`, `madvise`, `POSIX_FADV_DONTNEED`, and `mimalloc`; macOS Apple Silicon P-core QoS sizing, `F_RDAHEAD`, `F_PREALLOCATE`, and `F_NOCACHE`.
+- **`codecs/`** — Format/algorithm kernels:
+  - `deflate_turbo.rs`: CRC32C-hash + AVX2 match-extension fast Deflate encoder
+  - `deflate_rapid.rs`: `rapidgzip`-style two-stage speculative-window parallel Inflate with branchless 64-bit refill, double-literal 11-bit LUT, `u128` wildcopy, SIMD window resolution, byte-budget backpressure, and zero-page elision
+  - `deflate_optimal.rs`: Parallel Viterbi shortest-path DAG Deflate encoder with 32 KiB cross-block sliding dict and Package-Merge Huffman (`Maximum` / large `Ultra` ZIP)
+  - `zopfli_zip.rs`: Multi-core `Zopfli` encoder (`Ultra` ZIP entries `<= 4 MiB`)
+  - `solid_cluster.rs`: Directed 4-band MIH + anchor dictionary-reuse solid file clustering (7Z / TAR)
+  - `zstd_dict.rs`: Zstd dictionary trainer (`train-dict`) & optional dictionary loader (`--zstd-dict`)
+  - `lz4_native.rs`: Native C `liblz4` + `LZ4-HC` FFI bindings
+  - `xz_parallel.rs`, `bz2_parallel.rs`, `tar_mmap.rs`: Multi-block parallel `.xz`, `.bz2`, and `mmap` `.tar` extract/test paths
+- **`parallel_stream.rs`** — Parallel `mmap` & streaming encoders/readers for GZIP (`pigz`-style `FZ` + 32 KiB cross-chunk dict), BZip2 (`bzip2-turbo` + `mibz2`), Zstd (multi-frame + optional dict + LDM), and LZ4 (`lz4-sys` + `B.Checksum`).
+- **`native.rs` / `service.rs` / `rar.rs` / `iso.rs` / `wim.rs` / `diff.rs` / `preview.rs` / `test.rs` / `sfx.rs` / `split_reader.rs`** — Backend orchestration, external `unrar.exe`/`rar.exe` adapter (`FASTZIP_RAR_TOOL`), parallel ISO 9660 extraction, WIM listing, in-memory archive diff/preview/test, SFX builder, and split-volume `*.001` reader.
 
-### Frontend (`frontend/src/`)
+### Desktop GUI (`src-tauri/` & `frontend/src/` & `src/tauri_commands/`)
 
-- **Pages**: Explorer (`ExplorerPage` with Finder Grid tiles, Auto-Drill wrapper folders, `ArchiveSunburst` X-Ray view, `ArchiveIntelligenceDock` right inspector, & Spacebar QuickLook), Compress (`CompressPage` with Intent Recipes, `motion` spring Speed-Size dial, & Double-Bezel vault), Compare (`ComparePage` Dual-Bay in-memory Archive Diff Studio), Files (`FileManagerPage` with Grid/List switcher & grouped sidebar), Tasks (`TasksPage`), Benchmark (`BenchmarkPage` with live `ParetoCanvas`), Logs (`LogsPage`), Settings (`SettingsPage`)
-- **Components**: Layout (seamless full-bleed `bg-surface` studio shell, pill `CollectShelf` dock), TitleBar (frameless 48px/`h-[48px]` integrated top bar matching inner `bg-elevated`/`bg-surface` segmented pill with spring-animated `motion` indicator, live radial Tasks progress trigger, `data-tauri-drag-region`, flush Windows 11 controls, theme cycle, `Ctrl+K` trigger), StudioArtwork (updated geometric mark & studio graphics), Switch, StatusBar (`bg-canvas/65` integrated footer), CommandPalette, DragDropOverlay, Toast, UpdateDialog, I18nProvider, FileIcon, HashModal, plus `components/explorer/` (`ArchiveIntelligenceDock`, `ArchiveSunburst`, `ExtractModal`, `PasswordPromptModal`, `PreviewDrawer`) and `components/benchmark/` (`ParetoCanvas`)
-- **State**: Zustand stores — `uiStore`, `settingsStore`, `taskStore`, `logStore`, `explorerStore`, `compressStore`, `compareStore`
-- **Hooks**: `useTauriEvent`, `useI18n`, `useTheme`, `useGlobalTaskEvents`, `useGlobalDragDrop`, `useKeyboardShortcuts`
-- **i18n**: Translations loaded at startup via `get_translations` command, cached in React Context (all 12 locales including `zh-CN`)
+- **Frontend**: Minimal two-mode Feishu/Lark-styled Tauri v2 + React 18 + TypeScript + Tailwind workspace (`ExplorerPage`, `CompressPage`, `TitleBar`, `StatusBar`, `CommandPalette`, `SettingsModal`, `HashModal`, `UpdateDialog`, `TaskPill`, `DragDropOverlay`, `ExtractModal`, `PasswordPromptModal`, `PreviewDrawer`; Zustand stores: `uiStore`, `settingsStore`, `taskStore`, `explorerStore`, `compressStore`).
+- **IPC Commands (`src/tauri_commands/`)**: `archive_commands` (`take_launch_intent`, `get_system_info`, `inspect_archive`, `list_archive`, `test_archive`, `preview_archive_entry`, `get_suggested_output_dir`, `get_backend_statuses`, `start_extract`, `start_compress`, `cancel_archive_task`), `file_manager_commands` (`stat_paths`, `reveal_in_explorer`), `hash_commands` (`calculate_all_checksums`), `settings_commands`, `update_commands`.
+- **Localization & Settings**: 12 locales in `locales/*.tsv` loaded via `src/localization.rs`; settings stored in `%LOCALAPPDATA%\FastZIP\settings.ini` (`src/settings.rs`), including HKCU Windows context-menu integration (`shell-extract`).
 
-### Archive pipeline (`src/archive/`)
+## Key Dependencies
 
-- **`mod.rs`** — Core types, zero-copy `mmap` + `libdeflater` SIMD parallel ZIP pipelines with per-thread `ZipArchive` cache + decoupled small-file I/O pool (`>=128` entries), NTFS `set_len` pre-allocation, pipelined `extract_tar`, `sevenz-turbo` (ASM LZMA2 + adaptive decode + auto BCJ2 for non-encrypted executables), ZSTD LDM + pledged size, and exclusions.
-- **`diff.rs`** — In-memory archive-to-archive structural diff (`ArchiveDiffReport`, cross-format & signed byte deltas).
-- **`parallel_stream.rs`** — `ParallelGzipWriter` (`pigz`-style single-member RFC 1952 GZIP), `ParallelBzip2Writer` (`pbzip2`-style multi-stream BZip2), `open_parallel_bzip2_reader` (`mibz2` SIMD decode), and bidirectional `ParallelLz4Writer` / `ParallelLz4Reader` (4 MiB independent blocks + xxHash32).
-- **`split_reader.rs`** — Zero-copy `SplitVolumeReader` (`Read + Seek`) over `*.001..NNN` split volumes.
-- **`native.rs`** — `NativeBackend` struct, `FILE_FLAG_SEQUENTIAL_SCAN` `open_file_sequential`, `open_parallel_xz_reader_for_path` (`lzma-turbo` `XzParallelReader`), buffered `ArchiveInputReader`, and parallel stream routing across all formats.
-- **`rar.rs`** — `RarBackend`. RAR support via external `unrar.exe`/`rar.exe`. Discovery checks `FASTZIP_RAR_TOOL` env var, PATH, and WinRAR install paths.
-- **`service.rs`** — `ArchiveService` facade. Routes by `ArchiveFormat` (RAR → RarBackend, everything else → NativeBackend).
-
-### Localization (`src/localization.rs`)
-
-12 supported locales. Detection order: `FASTZIP_LANG` env → settings.ini → `LC_*`/`LANG` env vars → Windows `GetUserDefaultUILanguage`. Translations stored as TSV files in `locales/`. The `translations_for()` function returns a `HashMap<String, String>` for a given locale code (used by the Tauri `get_translations` command).
-
-### Settings (`src/settings.rs`)
-
-Language/theme persisted to `%LOCALAPPDATA%\FastZIP\settings.ini`. Windows autostart via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\FastZIP`.
-
-### Tooling (`tools/`)
-
-PowerShell scripts for install/uninstall, shell context menu registration, installer building (Inno Setup via `build-installer.ps1`), PGO release compilation (`build-pgo.ps1`), and performance comparison. The installer definition is in `installer/FastZIP.iss`.
-
-## RAR adapter
-
-RAR is isolated from the native Rust pipeline. The backend shells out to `unrar.exe`/`rar.exe`. If no tool is found, RAR operations fail gracefully. Set `FASTZIP_RAR_TOOL` to override discovery.
-
-## Dependencies
-
-- **Compression & Perf**: `zip` (aes-crypto, bzip2, deflate, zstd, xz, lzma, deflate64), `flate2` (zlib-rs), `libdeflater`, `bzip2`, `mibz2`, `xz2` (mt), `tar`, `sevenz-turbo` + `lzma-turbo` (7z ASM r/w, parallel XZ decode, BCJ2), `lz4_flex` + `twox-hash`, `memmap2`, `rayon`, `blake3` (`rayon`), `crc32fast`, `sha2`
-- **GUI**: Tauri v2, `tauri-plugin-dialog`, `tauri-plugin-shell`
-- **CLI**: `clap` 4.5 with derive
-- **Frontend**: React 18, Zustand 5, Tailwind CSS 3, Vite 6
-- **Windows**: `windows-sys` 0.61 for AMSI, registry, globalization
-- **Dev**: `criterion` (benchmarks), `tempfile` (test fixtures)
+- **Compression & Hashing**: `libdeflater`, `flate2` (`zlib-rs`), `zopfli`, `sevenz-turbo`, `lzma-turbo`, `bzip2-turbo`, `mibz2`, `lz4-sys`, `lz4_flex`, `zstd` (`zstdmt`), `zip`, `tar`, `iso9660_simple`, `wim-parser`, `memchr`, `memmap2`, `rayon`, `twox-hash`, `blake3` (`rayon`), `crc32fast`, `sha2`
+- **OS & GUI**: `windows-sys` (Win32 I/O, AMSI, registry), `io-uring` + `mimalloc` (Linux), `libc` (Unix), `tauri` v2, `clap` 4.5

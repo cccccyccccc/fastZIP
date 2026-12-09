@@ -13,7 +13,7 @@
 
 [**Download Latest Release**](https://github.com/cccccyccccc/fastZIP/releases) · [Benchmarks](#benchmarks) · [Supported Formats](#supported-formats)
 
-[English](README.md) · [简体中文](docs/README_zh.md) · [日本語](docs/README_ja.md) · [한국어](docs/README_ko.md) · [Français](docs/README_fr.md) · [Deutsch](docs/README_de.md) · [Español](docs/README_es.md) · [Italiano](docs/README_it.md) · [Português](docs/README_pt-BR.md) · [Русский](docs/README_ru.md) · [العربية](docs/README_ar.md) · [Türkçe](docs/README_tr.md)
+**English** · [简体中文](docs/README_zh.md) · [日本語](docs/README_ja.md) · [한국어](docs/README_ko.md) · [Français](docs/README_fr.md) · [Deutsch](docs/README_de.md) · [Español](docs/README_es.md) · [Italiano](docs/README_it.md) · [Português](docs/README_pt-BR.md) · [Русский](docs/README_ru.md) · [العربية](docs/README_ar.md) · [Türkçe](docs/README_tr.md)
 
 </div>
 
@@ -1007,23 +1007,24 @@ Measured in public workflow run [`48333146829`](https://github.com/cccccyccccc/f
 FastZIP also ships a fast, zero-GUI command-line binary (`fastzip-cli`) for scripts, servers, and benchmarks:
 
 ```bash
-# List archive contents (including legacy codepages)
+# List archive contents and test integrity
 fastzip-cli list archive.zip
-fastzip-cli list legacy.zip --codepage 932
-
-# Smart extract, test integrity, or compute checksums
-fastzip-cli extract archive.zip -o ./output
 fastzip-cli test archive.7z --password secret
+
+# Smart extract (including legacy codepages) or compute checksums
+fastzip-cli extract archive.zip -o ./output
+fastzip-cli extract legacy.zip -o ./output --codepage 932
 fastzip-cli checksum payload.bin --algo blake3
 
-# Multi-core compress with optional encryption, split volumes, or exclusions
+# Multi-core compress with optional encryption or Zstd dictionary training
 fastzip-cli compress ./folder -o output.zip
 fastzip-cli compress ./folder -o output.7z --level maximum --password secret --encrypt-file-names
 fastzip-cli compress ./folder -o backup.tar.zst --threads 16
+fastzip-cli train-dict ./logs -o logs.zdict
+fastzip-cli compress ./logs -o logs.tar.zst --zstd-dict logs.zdict
 
-# Built-in hardware codec benchmark & archive diff
+# Built-in hardware codec benchmark
 fastzip-cli benchmark -o ./results
-fastzip-cli diff v1.zip v2.zip
 ```
 
 </details>

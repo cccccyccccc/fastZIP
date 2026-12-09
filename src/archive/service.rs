@@ -126,6 +126,16 @@ impl ArchiveService {
         test::test_archive(path, password)
     }
 
+    pub fn test_archive_with_dict(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+        format_override: Option<ArchiveFormat>,
+        zstd_dict: Option<&Path>,
+    ) -> Result<TestReport> {
+        test::test_archive_with_dict(path, password, format_override, zstd_dict)
+    }
+
     pub fn extract_archive(
         &self,
         path: &Path,
@@ -339,8 +349,18 @@ impl ArchiveService {
         format: ArchiveFormat,
         password: Option<&str>,
     ) -> Result<TestReport> {
+        self.test_archive_from_stdin_with_dict(format, password, None)
+    }
+
+    /// Read an archive from stdin and test its integrity with an optional Zstd dictionary.
+    pub fn test_archive_from_stdin_with_dict(
+        &self,
+        format: ArchiveFormat,
+        password: Option<&str>,
+        zstd_dict: Option<&Path>,
+    ) -> Result<TestReport> {
         let temp_file = read_stdin_to_temp(format)?;
-        test::test_archive(temp_file.path(), password)
+        test::test_archive_with_dict(temp_file.path(), password, Some(format), zstd_dict)
     }
 
     /// Read an archive from stdin and extract it.

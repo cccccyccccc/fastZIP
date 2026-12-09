@@ -1007,23 +1007,24 @@ FastZIP 是一款无广告、零打扰的桌面压缩与归档工具：界面克
 如需在终端、服务器或自动化脚本中使用，可直接使用零 GUI 依赖的 `fastzip-cli`：
 
 ```bash
-# 查看压缩包内容（支持指定代码页）
+# 查看压缩包内容与校验完整性
 fastzip-cli list archive.zip
-fastzip-cli list legacy.zip --codepage 936
-
-# 智能解压、完整性校验与文件哈希
-fastzip-cli extract archive.zip -o ./output
 fastzip-cli test archive.7z --password secret
+
+# 智能解压（支持指定代码页）与计算文件哈希
+fastzip-cli extract archive.zip -o ./output
+fastzip-cli extract legacy.zip -o ./output --codepage 936
 fastzip-cli checksum payload.bin --algo blake3
 
-# 多核压缩（支持加密、7Z 文件名加密与分卷）
+# 多核压缩（支持加密、7Z 文件名隐藏及 Zstd 字典训练）
 fastzip-cli compress ./folder -o output.zip
 fastzip-cli compress ./folder -o output.7z --level maximum --password secret --encrypt-file-names
 fastzip-cli compress ./folder -o backup.tar.zst --threads 16
+fastzip-cli train-dict ./logs -o logs.zdict
+fastzip-cli compress ./logs -o logs.tar.zst --zstd-dict logs.zdict
 
-# 基准测试与归档版本对比
+# 内置硬件编解码基准测试
 fastzip-cli benchmark -o ./results
-fastzip-cli diff v1.zip v2.zip
 ```
 
 </details>

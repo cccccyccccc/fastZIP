@@ -9,9 +9,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::archive::service::ArchiveInspection;
 use crate::archive::test::TestReport;
 use crate::archive::{
-    ArchiveDiffReport, ArchiveEntry, ArchiveService, BackendStatus, CompressionFormat,
-    CompressionOptions, EntryPreview, ExtractOptions, ExtractPathPlan, OverwriteMode,
-    resolve_excluded_paths, suggested_extract_output_dir,
+    ArchiveEntry, ArchiveService, BackendStatus, CompressionFormat, CompressionOptions,
+    EntryPreview, ExtractOptions, ExtractPathPlan, OverwriteMode, resolve_excluded_paths,
+    suggested_extract_output_dir,
 };
 use crate::encoding::FilenameEncoding;
 
@@ -49,10 +49,6 @@ impl AppState {
 
 pub fn init_app_state_with_intent(app: &mut tauri::App, launch_intent: Option<LaunchIntent>) {
     app.manage(AppState::new(launch_intent));
-}
-
-pub fn init_app_state(app: &mut tauri::App) {
-    init_app_state_with_intent(app, None);
 }
 
 #[tauri::command]
@@ -179,32 +175,6 @@ pub async fn test_archive(
     })
     .await
     .map_err(|e| format!("Test task failed: {e}"))?
-}
-
-#[tauri::command]
-pub async fn diff_archives(
-    state: State<'_, AppState>,
-    left_path: PathBuf,
-    right_path: PathBuf,
-    left_password: Option<String>,
-    right_password: Option<String>,
-    encoding: Option<FilenameEncoding>,
-) -> Result<ArchiveDiffReport, String> {
-    let service = state.service.clone();
-    let encoding = encoding.unwrap_or(FilenameEncoding::Auto);
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::archive::diff::diff_archives(
-            &service,
-            &left_path,
-            &right_path,
-            left_password.as_deref(),
-            right_password.as_deref(),
-            encoding,
-        )
-        .map_err(|e| format!("{e:#}"))
-    })
-    .await
-    .map_err(|e| format!("Diff task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -360,6 +330,7 @@ pub fn start_extract(
             password: request.password,
             filename_encoding: request.filename_encoding,
             scan_files: request.scan_files,
+            zstd_dict: None,
         };
 
         let mut bytes_processed: u64 = 0;

@@ -1,5 +1,4 @@
 pub mod archive_commands;
-pub mod benchmark_commands;
 pub mod file_manager_commands;
 pub mod hash_commands;
 pub mod settings_commands;

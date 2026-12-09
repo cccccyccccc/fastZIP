@@ -57,7 +57,7 @@ use native::{ArchiveInputReader, open_archive_input_reader};
 use parallel_stream::{
     ParallelBzip2Writer, ParallelGzipWriter, ParallelLz4Writer, ParallelZstdWriter,
     compress_bzip2_mmap_parallel, compress_gzip_mmap_parallel, compress_lz4_mmap_parallel,
-    compress_zstd_mmap_parallel,
+    compress_zstd_mmap_parallel_with_dict,
 };
 use sevenz_turbo::encoder_options::{
     AesEncoderOptions as SevenZAesEncoderOptions, DeltaOptions as SevenZDeltaOptions,
@@ -79,6 +79,7 @@ use zip::ZipArchive;
 use zip::write::{FileOptions as ZipFileOptions, SimpleFileOptions};
 use zstd::stream::Encoder as ZstdEncoder;
 
+pub use codecs::zstd_dict::{DEFAULT_ZSTD_DICT_BYTES, train_zstd_dictionary_from_paths};
 pub use diff::{ArchiveDiffEntry, ArchiveDiffKind, ArchiveDiffReport};
 pub use preview::{EntryPreview, PreviewKind};
 pub use service::{ArchiveInspection, ArchiveService, BackendStatus};
@@ -326,6 +327,8 @@ pub struct ExtractOptions {
     pub password: Option<String>,
     pub filename_encoding: FilenameEncoding,
     pub scan_files: bool,
+    #[serde(default)]
+    pub zstd_dict: Option<PathBuf>,
 }
 
 impl Default for ExtractOptions {
@@ -337,6 +340,7 @@ impl Default for ExtractOptions {
             password: None,
             filename_encoding: FilenameEncoding::Utf8,
             scan_files: false,
+            zstd_dict: None,
         }
     }
 }
@@ -756,6 +760,8 @@ pub struct CompressionOptions {
     pub sfx: bool,
     #[serde(default)]
     pub modern_7z: bool,
+    #[serde(default)]
+    pub zstd_dict: Option<PathBuf>,
 }
 
 impl Default for CompressionOptions {
@@ -770,6 +776,7 @@ impl Default for CompressionOptions {
             split_volume_size: None,
             sfx: false,
             modern_7z: false,
+            zstd_dict: None,
         }
     }
 }
@@ -3957,11 +3964,16 @@ fn create_zstd_encoder<W: Write>(
     options: &CompressionOptions,
     pledged_src_size: Option<u64>,
     enable_ldm: bool,
+    dict: Option<&[u8]>,
 ) -> Result<ZstdEncoder<'static, W>> {
     let level = options.level.zstd_level() as i32;
     let thread_count = options.thread_count.max(1);
-    let mut encoder =
-        ZstdEncoder::new(writer, level).with_context(|| "Failed to initialize Zstd compression")?;
+    let mut encoder = match dict {
+        Some(d) => ZstdEncoder::with_dictionary(writer, level, d)
+            .with_context(|| "Failed to initialize Zstd dictionary compression")?,
+        None => ZstdEncoder::new(writer, level)
+            .with_context(|| "Failed to initialize Zstd compression")?,
+    };
     if thread_count > 1 {
         encoder
             .multithread(thread_count)
@@ -4012,13 +4024,15 @@ fn create_tar_zst_archive<F>(
 where
     F: FnMut(u64),
 {
+    let dict = codecs::zstd_dict::load_optional_zstd_dict(options.zstd_dict.as_deref())?;
     let cluster = should_cluster_tar(options.level);
     let zstd_level = options.level.zstd_level();
     if options.thread_count > 1 && zstd_level <= 9 {
-        let encoder = ParallelZstdWriter::new(
+        let encoder = ParallelZstdWriter::new_with_dict(
             BufWriter::with_capacity(2 * 1024 * 1024, output_file),
             zstd_level as i32,
             options.thread_count as usize,
+            dict,
         )?;
         let mut builder = TarBuilder::new(encoder);
         let mut seen_entries = HashSet::new();
@@ -4065,6 +4079,7 @@ where
         options,
         None,
         estimated_bytes >= 8 * 1024 * 1024,
+        dict.as_deref().map(|v| v.as_slice()),
     )?;
     let mut builder = TarBuilder::new(encoder);
     let mut seen_entries = HashSet::new();
@@ -4468,12 +4483,14 @@ where
     }
 
     let use_simhash = options.level != CompressionLevel::Fastest;
+    let solid_dict_bytes = u64::from(options.level.sevenz_dictionary_size());
 
     if !solid_lzma2.is_empty() {
         solid_lzma2.sort_by_cached_key(|f| solid_sort_key(&f.archive_path));
         if use_simhash {
-            cluster_files_by_simhash_slice(
+            crate::archive::codecs::solid_cluster::cluster_files_for_solid_reuse(
                 &mut solid_lzma2,
+                solid_dict_bytes,
                 |f| f.source_path.as_path(),
                 |f| f.input_len,
             );
@@ -4494,8 +4511,9 @@ where
     if !solid_bcj2.is_empty() {
         solid_bcj2.sort_by_cached_key(|f| solid_sort_key(&f.archive_path));
         if use_simhash {
-            cluster_files_by_simhash_slice(
+            crate::archive::codecs::solid_cluster::cluster_files_for_solid_reuse(
                 &mut solid_bcj2,
+                solid_dict_bytes,
                 |f| f.source_path.as_path(),
                 |f| f.input_len,
             );
@@ -4516,8 +4534,9 @@ where
     if !solid_bcj_arm64.is_empty() {
         solid_bcj_arm64.sort_by_cached_key(|f| solid_sort_key(&f.archive_path));
         if use_simhash {
-            cluster_files_by_simhash_slice(
+            crate::archive::codecs::solid_cluster::cluster_files_for_solid_reuse(
                 &mut solid_bcj_arm64,
+                solid_dict_bytes,
                 |f| f.source_path.as_path(),
                 |f| f.input_len,
             );
@@ -4538,8 +4557,9 @@ where
     if !solid_bcj_riscv.is_empty() {
         solid_bcj_riscv.sort_by_cached_key(|f| solid_sort_key(&f.archive_path));
         if use_simhash {
-            cluster_files_by_simhash_slice(
+            crate::archive::codecs::solid_cluster::cluster_files_for_solid_reuse(
                 &mut solid_bcj_riscv,
+                solid_dict_bytes,
                 |f| f.source_path.as_path(),
                 |f| f.input_len,
             );
@@ -4559,6 +4579,14 @@ where
 
     for (dist, mut delta_files) in solid_delta {
         delta_files.sort_by_cached_key(|f| solid_sort_key(&f.archive_path));
+        if use_simhash {
+            crate::archive::codecs::solid_cluster::cluster_files_for_solid_reuse(
+                &mut delta_files,
+                solid_dict_bytes,
+                |f| f.source_path.as_path(),
+                |f| f.input_len,
+            );
+        }
         let total_bytes: u64 = delta_files
             .iter()
             .fold(0u64, |acc, f| acc.saturating_add(f.input_len));
@@ -4575,8 +4603,9 @@ where
     if !solid_ppmd.is_empty() {
         solid_ppmd.sort_by_cached_key(|f| solid_sort_key(&f.archive_path));
         if use_simhash {
-            cluster_files_by_simhash_slice(
+            crate::archive::codecs::solid_cluster::cluster_files_for_solid_reuse(
                 &mut solid_ppmd,
+                solid_dict_bytes,
                 |f| f.source_path.as_path(),
                 |f| f.input_len,
             );
@@ -4625,205 +4654,24 @@ fn solid_sort_key(archive_path: &str) -> (String, String, String) {
     (ext, filename, lower_path)
 }
 
-#[inline]
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
-
-fn feed_simhash_window(data: &[u8], counts: &mut [u32; 64], total_shingles: &mut u32) {
-    let mut i = 0usize;
-    while i + 4 <= data.len() {
-        let w = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
-        let h = splitmix64(u64::from(w));
-        for bit in 0..64 {
-            counts[bit] += ((h >> bit) & 1) as u32;
-        }
-        *total_shingles += 1;
-        i += 2;
-    }
-}
-
+#[cfg(test)]
 pub(crate) fn compute_content_simhash(path: &Path, file_len: u64) -> Option<u64> {
-    if file_len < 128 {
-        return None;
-    }
-    let mut file = File::open(path).ok()?;
-    let head_len = (file_len as usize).min(8192);
-    let mut buf = vec![0u8; head_len];
-    if file.read_exact(&mut buf).is_err() {
-        return None;
-    }
-
-    let mut counts = [0u32; 64];
-    let mut total_shingles = 0u32;
-    feed_simhash_window(&buf, &mut counts, &mut total_shingles);
-
-    if file_len > 16 * 1024 {
-        let mut tail = [0u8; 8192];
-        if file.seek(SeekFrom::Start(file_len - 8192)).is_ok() && file.read_exact(&mut tail).is_ok()
-        {
-            feed_simhash_window(&tail, &mut counts, &mut total_shingles);
-        }
-    }
-
-    if total_shingles == 0 {
-        return None;
-    }
-    let threshold = total_shingles;
-    let mut simhash = 0u64;
-    for (bit, &cnt) in counts.iter().enumerate() {
-        if cnt.saturating_mul(2) >= threshold {
-            simhash |= 1u64 << bit;
-        }
-    }
-    Some(simhash)
+    crate::archive::codecs::solid_cluster::compute_content_simhash(path, file_len)
 }
 
-/// Clusters an already fallback-sorted slice of files using greedy 64-bit SimHash Hamming
-/// nearest-neighbor chaining (`distance <= 14`), pulling near-duplicates and multi-version files
-/// adjacent inside the solid compression stream even across different folders or filenames.
+#[cfg(test)]
 fn cluster_files_by_simhash_slice<T, P, L>(slice: &mut [T], path_of: P, len_of: L)
 where
     T: Sync,
     P: Fn(&T) -> &Path + Sync,
     L: Fn(&T) -> u64 + Sync,
 {
-    const SIMHASH_LINK_THRESHOLD: u32 = 14;
-    let n = slice.len();
-    if n < 4 || n > 8192 {
-        return;
-    }
-
-    let hashes: Vec<Option<u64>> = slice
-        .par_iter()
-        .map(|item| compute_content_simhash(path_of(item), len_of(item)))
-        .collect();
-
-    // Gray-code sorted list of indices with valid hashes lets large buckets find Hamming neighbors fast.
-    let mut gray_indices = Vec::new();
-    if n > 1024 {
-        gray_indices = hashes
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &h)| h.map(|val| (val ^ (val >> 1), idx)))
-            .collect::<Vec<_>>();
-        gray_indices.sort_unstable();
-    }
-    let mut gray_pos = vec![usize::MAX; n];
-    for (pos, &(_, idx)) in gray_indices.iter().enumerate() {
-        gray_pos[idx] = pos;
-    }
-
-    let mut visited = vec![false; n];
-    let mut order = Vec::with_capacity(n);
-    let mut next_fallback = 0usize;
-
-    while order.len() < n {
-        while next_fallback < n && visited[next_fallback] {
-            next_fallback += 1;
-        }
-        if next_fallback >= n {
-            break;
-        }
-        let mut cur = next_fallback;
-        loop {
-            visited[cur] = true;
-            order.push(cur);
-
-            let Some(cur_hash) = hashes[cur] else {
-                break;
-            };
-
-            let mut best: Option<(u32, usize)> = None;
-            if n <= 1024 {
-                for (cand, &cand_hash_opt) in hashes.iter().enumerate() {
-                    if visited[cand] {
-                        continue;
-                    }
-                    let Some(ch) = cand_hash_opt else {
-                        continue;
-                    };
-                    let dist = (cur_hash ^ ch).count_ones();
-                    if dist <= SIMHASH_LINK_THRESHOLD
-                        && best.is_none_or(|(bdist, bidx)| (dist, cand) < (bdist, bidx))
-                    {
-                        best = Some((dist, cand));
-                        if dist == 0 {
-                            break;
-                        }
-                    }
-                }
-            } else {
-                let gpos = gray_pos[cur];
-                if gpos != usize::MAX {
-                    let lo = gpos.saturating_sub(256);
-                    let hi = (gpos + 257).min(gray_indices.len());
-                    for &(_, cand) in &gray_indices[lo..hi] {
-                        if visited[cand] {
-                            continue;
-                        }
-                        let ch = hashes[cand].unwrap();
-                        let dist = (cur_hash ^ ch).count_ones();
-                        if dist <= SIMHASH_LINK_THRESHOLD
-                            && best.is_none_or(|(bdist, bidx)| (dist, cand) < (bdist, bidx))
-                        {
-                            best = Some((dist, cand));
-                            if dist == 0 {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if best.is_none() {
-                    let mut checked = 0usize;
-                    let mut scan = next_fallback;
-                    while scan < n && checked < 512 {
-                        if !visited[scan] {
-                            checked += 1;
-                            if let Some(ch) = hashes[scan] {
-                                let dist = (cur_hash ^ ch).count_ones();
-                                if dist <= SIMHASH_LINK_THRESHOLD
-                                    && best.is_none_or(|(bdist, bidx)| (dist, scan) < (bdist, bidx))
-                                {
-                                    best = Some((dist, scan));
-                                    if dist == 0 {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        scan += 1;
-                    }
-                }
-            }
-
-            if let Some((_, next_idx)) = best {
-                cur = next_idx;
-            } else {
-                break;
-            }
-        }
-    }
-
-    // Apply permutation in-place via cycle decomposition.
-    for i in 0..n {
-        if order[i] == i {
-            continue;
-        }
-        let mut cur = i;
-        loop {
-            let next = order[cur];
-            order[cur] = cur;
-            if next == i {
-                break;
-            }
-            slice.swap(cur, next);
-            cur = next;
-        }
-    }
+    crate::archive::codecs::solid_cluster::cluster_files_for_solid_reuse(
+        slice,
+        16 * 1024 * 1024,
+        path_of,
+        len_of,
+    );
 }
 
 fn write_sevenz_solid_bucket<'a, F, C>(
@@ -5076,11 +4924,27 @@ pub(crate) fn detect_executable_filter(path: &Path) -> Option<SevenZExecutableFi
     None
 }
 
+fn shannon_entropy_256(counts: &[u32; 256], total: usize) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    let inv = 1.0 / (total as f64);
+    let mut h = 0.0f64;
+    for &c in counts {
+        if c > 0 {
+            let p = (c as f64) * inv;
+            h -= p * p.log2();
+        }
+    }
+    h
+}
+
 pub(crate) fn detect_delta_distance(path: &Path) -> Option<u32> {
     let ext = path
         .extension()
         .and_then(|v| v.to_str())
-        .map(|v| v.to_ascii_lowercase())?;
+        .map(|v| v.to_ascii_lowercase())
+        .unwrap_or_default();
 
     match ext.as_str() {
         "wav" => {
@@ -5113,7 +4977,7 @@ pub(crate) fn detect_delta_distance(path: &Path) -> Option<u32> {
                 let padded = chunk_size.saturating_add(chunk_size & 1);
                 pos = data_start.checked_add(padded)?;
             }
-            None
+            return None;
         }
         "bmp" => {
             let mut file = File::open(path).ok()?;
@@ -5131,13 +4995,109 @@ pub(crate) fn detect_delta_distance(path: &Path) -> Option<u32> {
             if compression != 0 {
                 return None;
             }
-            match bpp {
+            return match bpp {
                 24 => Some(3),
                 32 => Some(4),
                 _ => None,
-            }
+            };
         }
-        _ => None,
+        _ => {}
+    }
+
+    if is_ppmd_text_path(path)
+        || is_likely_incompressible_path(path)
+        || matches!(
+            ext.as_str(),
+            "rs" | "c"
+                | "cc"
+                | "cpp"
+                | "h"
+                | "hpp"
+                | "py"
+                | "js"
+                | "ts"
+                | "tsx"
+                | "jsx"
+                | "json"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "csv"
+                | "tsv"
+                | "log"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "sh"
+                | "ps1"
+                | "bat"
+                | "sql"
+                | "css"
+                | "scss"
+                | "svg"
+                | "java"
+                | "go"
+                | "rb"
+                | "php"
+                | "cs"
+        )
+        || detect_executable_filter(path).is_some()
+    {
+        return None;
+    }
+
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 32 * 1024 {
+        return None;
+    }
+
+    let sample_offset = (file_len / 4).min(4096);
+    file.seek(SeekFrom::Start(sample_offset)).ok()?;
+    let to_read = ((file_len - sample_offset) as usize).min(16 * 1024);
+    let mut sample = vec![0u8; to_read];
+    let n = file.read(&mut sample).ok()?;
+    sample.truncate(n);
+    if sample.len() < 4096 {
+        return None;
+    }
+
+    let ascii_count = sample
+        .iter()
+        .filter(|&&b| matches!(b, 0x20..=0x7E | b'\t' | b'\n' | b'\r'))
+        .count();
+    if ascii_count.saturating_mul(100) > sample.len().saturating_mul(85) {
+        return None;
+    }
+
+    let mut raw_counts = [0u32; 256];
+    for &b in &sample {
+        raw_counts[b as usize] += 1;
+    }
+    let raw_h = shannon_entropy_256(&raw_counts, sample.len());
+    if raw_h < 0.8 {
+        return None;
+    }
+
+    let mut best: Option<(u32, f64)> = None;
+    for dist in [1u32, 2, 3, 4, 8] {
+        let d = dist as usize;
+        let mut counts = [0u32; 256];
+        for i in d..sample.len() {
+            let delta = sample[i].wrapping_sub(sample[i - d]);
+            counts[delta as usize] += 1;
+        }
+        let h = shannon_entropy_256(&counts, sample.len() - d);
+        if best.is_none_or(|(_, bh)| h < bh) {
+            best = Some((dist, h));
+        }
+    }
+
+    let (best_d, best_h) = best?;
+    if best_h <= raw_h * 0.90 && (raw_h - best_h) >= 0.45 {
+        Some(best_d)
+    } else {
+        None
     }
 }
 
@@ -5635,14 +5595,20 @@ where
                     progress,
                     should_cancel,
                 ),
-                CompressionFormat::Zst => compress_zstd_mmap_parallel(
-                    &mmap[..],
-                    &mut buffered,
-                    options.level.zstd_level() as i32,
-                    options.thread_count as usize,
-                    progress,
-                    should_cancel,
-                ),
+                CompressionFormat::Zst => {
+                    let dict =
+                        codecs::zstd_dict::load_optional_zstd_dict(options.zstd_dict.as_deref())
+                            .map_err(io::Error::other)?;
+                    compress_zstd_mmap_parallel_with_dict(
+                        &mmap[..],
+                        &mut buffered,
+                        options.level.zstd_level() as i32,
+                        options.thread_count as usize,
+                        dict.as_deref().map(|v| v.as_slice()),
+                        progress,
+                        should_cancel,
+                    )
+                }
                 CompressionFormat::Lz4 => compress_lz4_mmap_parallel(
                     &mmap[..],
                     &mut buffered,
@@ -5773,12 +5739,14 @@ where
             buffered.flush()?;
         }
         CompressionFormat::Zst => {
+            let dict = codecs::zstd_dict::load_optional_zstd_dict(options.zstd_dict.as_deref())?;
             let zstd_level = options.level.zstd_level();
             if options.thread_count > 1 && zstd_level <= 9 && input_len >= 8 * 1024 * 1024 {
-                let mut encoder = ParallelZstdWriter::new(
+                let mut encoder = ParallelZstdWriter::new_with_dict(
                     BufWriter::with_capacity(2 * 1024 * 1024, output_file),
                     zstd_level as i32,
                     options.thread_count as usize,
+                    dict,
                 )?;
                 copy_stream_unallocated(&mut reader, &mut encoder)
                     .with_context(|| format!("Failed to compress {}", source.display()))?;
@@ -5792,6 +5760,7 @@ where
                     options,
                     Some(input_len),
                     input_len >= 8 * 1024 * 1024,
+                    dict.as_deref().map(|v| v.as_slice()),
                 )?;
                 copy_stream_unallocated(&mut reader, &mut encoder)
                     .with_context(|| format!("Failed to compress {}", source.display()))?;
@@ -7845,6 +7814,44 @@ where
         .filter(|m| m.len() as u64 == file.input_len)
         .map(Arc::new);
 
+    if matches!(
+        options.level,
+        CompressionLevel::Maximum | CompressionLevel::Ultra
+    ) && let Some(mmap) = mmap_shared.as_ref()
+    {
+        ensure_not_canceled(should_cancel)?;
+        let iterations = if options.level == CompressionLevel::Ultra {
+            3
+        } else {
+            2
+        };
+        let compressed = crate::archive::codecs::deflate_optimal::compress_raw_deflate_optimal(
+            &mmap[..],
+            iterations,
+            true,
+        );
+        ensure_not_canceled(should_cancel)?;
+        let crc_chunks: Vec<Crc32Hasher> = mmap[..]
+            .par_chunks(1024 * 1024)
+            .map(|c| {
+                let mut h = Crc32Hasher::new();
+                h.update(c);
+                h
+            })
+            .collect();
+        let mut combined = Crc32Hasher::new();
+        for h in crc_chunks {
+            combined.combine(&h);
+        }
+        output.write_all(&compressed)?;
+        progress(mmap.len() as u64);
+        return Ok(ParallelDeflateEntryOutput {
+            crc32: combined.finalize(),
+            compressed_size: compressed.len() as u64,
+            chunk_index: None,
+        });
+    }
+
     for _ in 0..worker_count {
         let source_path = file.source_path.clone();
         let mmap_worker = mmap_shared.clone();
@@ -8287,6 +8294,37 @@ fn compress_zip_whole_buffer_deflate_into(
         ));
     }
 
+    if level == CompressionLevel::Maximum {
+        let parallel = input.len() >= 2 * 1024 * 1024;
+        return Ok(
+            crate::archive::codecs::deflate_optimal::compress_raw_deflate_optimal(
+                input, 2, parallel,
+            ),
+        );
+    }
+
+    if level == CompressionLevel::Ultra && !input.is_empty() {
+        if input.len() <= crate::archive::codecs::zopfli_zip::ZIP_ZOPFLI_MAX_ENTRY_BYTES {
+            let output_capacity = compressor.deflate_compress_bound(input.len());
+            if scratch.len() < output_capacity {
+                scratch.resize(output_capacity, 0);
+            }
+            let written = compressor
+                .deflate_compress(input, &mut scratch[..output_capacity])
+                .map_err(|error| anyhow!("Failed to compress a ZIP deflate buffer: {error}"))?;
+            if let Ok(zopfli_out) =
+                crate::archive::codecs::zopfli_zip::compress_raw_deflate_zopfli(input)
+                && zopfli_out.len() < written
+            {
+                return Ok(zopfli_out);
+            }
+            return Ok(scratch[..written].to_vec());
+        }
+        return Ok(
+            crate::archive::codecs::deflate_optimal::compress_raw_deflate_optimal(input, 3, true),
+        );
+    }
+
     let output_capacity = compressor.deflate_compress_bound(input.len());
     if scratch.len() < output_capacity {
         scratch.resize(output_capacity, 0);
@@ -8294,16 +8332,6 @@ fn compress_zip_whole_buffer_deflate_into(
     let written = compressor
         .deflate_compress(input, &mut scratch[..output_capacity])
         .map_err(|error| anyhow!("Failed to compress a ZIP deflate buffer: {error}"))?;
-
-    if level == CompressionLevel::Ultra
-        && !input.is_empty()
-        && input.len() <= crate::archive::codecs::zopfli_zip::ZIP_ZOPFLI_MAX_ENTRY_BYTES
-        && let Ok(zopfli_out) =
-            crate::archive::codecs::zopfli_zip::compress_raw_deflate_zopfli(input)
-        && zopfli_out.len() < written
-    {
-        return Ok(zopfli_out);
-    }
 
     Ok(scratch[..written].to_vec())
 }
@@ -9135,8 +9163,9 @@ where
     files.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
     let compressible_end = files.partition_point(|f| !f.sort_key.0);
     if compressible_end >= 4 {
-        cluster_files_by_simhash_slice(
+        crate::archive::codecs::solid_cluster::cluster_files_for_solid_reuse(
             &mut files[..compressible_end],
+            16 * 1024 * 1024,
             |f| f.source_path.as_path(),
             |f| f.metadata.len(),
         );
@@ -10717,6 +10746,124 @@ mod tests {
         let bmp_path = dir.path().join("img.bmp");
         fs::write(&bmp_path, &bmp).unwrap();
         assert_eq!(detect_delta_distance(&bmp_path), Some(3));
+    }
+
+    #[test]
+    fn smart_delta_stride_detection_and_7z_size_reduction() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Extensionless smooth 16-bit LE medical/waveform raster -> Delta(2)
+        let mut s16 = Vec::with_capacity(128 * 1024);
+        for i in 0..65_536u32 {
+            let val = ((i.wrapping_mul(19)) & 0xFFFF) as u16;
+            s16.extend_from_slice(&val.to_le_bytes());
+        }
+        let raster_path = dir.path().join("medical_raster");
+        fs::write(&raster_path, &s16).unwrap();
+        assert_eq!(detect_delta_distance(&raster_path), Some(2));
+
+        // 2. Smooth 32-bit LE array (.raw) -> Delta(4)
+        let mut s32 = Vec::with_capacity(128 * 1024);
+        for i in 0..32_768u32 {
+            let v = i.wrapping_mul(257).wrapping_add(0x0102_0300);
+            s32.extend_from_slice(&v.to_le_bytes());
+        }
+        let raw32_path = dir.path().join("frame.raw");
+        fs::write(&raw32_path, &s32).unwrap();
+        assert_eq!(detect_delta_distance(&raw32_path), Some(4));
+
+        // 3. Smooth 64-bit monotonic table (.dat) -> Delta(8)
+        let mut s64 = Vec::with_capacity(128 * 1024);
+        for i in 0..16_384u64 {
+            let v = i.wrapping_mul(0x0101_0101_0001).wrapping_add(1_000_000);
+            s64.extend_from_slice(&v.to_le_bytes());
+        }
+        let dat64_path = dir.path().join("offsets.dat");
+        fs::write(&dat64_path, &s64).unwrap();
+        assert_eq!(detect_delta_distance(&dat64_path), Some(8));
+
+        // 4. Plain ASCII text and pseudo-random incompressible binary -> None
+        let txt_path = dir.path().join("large_text");
+        fs::write(
+            &txt_path,
+            b"0123456789abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ\n".repeat(1024),
+        )
+        .unwrap();
+        assert_eq!(detect_delta_distance(&txt_path), None);
+
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand_bytes = Vec::with_capacity(64 * 1024);
+        for _ in 0..(64 * 1024 / 8) {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rand_bytes.extend_from_slice(&rng.to_le_bytes());
+        }
+        let rand_path = dir.path().join("noise.bin");
+        fs::write(&rand_path, &rand_bytes).unwrap();
+        assert_eq!(detect_delta_distance(&rand_path), None);
+
+        // 5. Real 7Z Delta compression strictly beats plain LZMA2 and roundtrips losslessly.
+        let mut smooth_u16 = Vec::with_capacity(128 * 1024);
+        let mut acc = 0i32;
+        for i in 0..65_536i32 {
+            acc += (i % 7) - 2;
+            smooth_u16.extend_from_slice(&((acc as i16) as u16).to_le_bytes());
+        }
+        let raw_bin = dir.path().join("wave_no_ext");
+        fs::write(&raw_bin, &smooth_u16).unwrap();
+        assert_eq!(detect_delta_distance(&raw_bin), Some(2));
+
+        let arc_delta = dir.path().join("delta.7z");
+        create_archive_from_sources(
+            &[raw_bin.clone()],
+            &[],
+            &arc_delta,
+            CompressionOptions {
+                format: CompressionFormat::SevenZip,
+                level: CompressionLevel::Normal,
+                thread_count: 2,
+                ..CompressionOptions::default()
+            },
+            &mut |_| {},
+            &mut || false,
+        )
+        .unwrap();
+
+        let arc_plain = dir.path().join("plain.7z");
+        {
+            let mut w = SevenZWriter::create(&arc_plain).unwrap();
+            let opts = SevenZLzma2Options::from_level(CompressionLevel::Normal.sevenz_level());
+            w.set_content_methods(vec![opts.into()]);
+            w.push_archive_entry(
+                SevenZArchiveEntry::from_path(&raw_bin, "wave_no_ext".to_string()),
+                Some(File::open(&raw_bin).unwrap()),
+            )
+            .unwrap();
+            w.finish().unwrap();
+        }
+
+        let delta_size = fs::metadata(&arc_delta).unwrap().len();
+        let plain_size = fs::metadata(&arc_plain).unwrap().len();
+        assert!(
+            delta_size < plain_size,
+            "expected Delta(2) 7z ({delta_size}) < plain LZMA2 ({plain_size})"
+        );
+
+        let ext_dir = dir.path().join("out");
+        extract_7z(
+            &arc_delta,
+            &ExtractOptions {
+                output_dir: ext_dir.clone(),
+                overwrite_mode: OverwriteMode::Overwrite,
+                ..ExtractOptions::default()
+            },
+            &ExtractPathPlan::default(),
+            &mut |_| {},
+            &mut || false,
+        )
+        .unwrap();
+        assert_eq!(fs::read(ext_dir.join("wave_no_ext")).unwrap(), smooth_u16);
     }
 
     #[test]
