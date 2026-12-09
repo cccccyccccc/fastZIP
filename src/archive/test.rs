@@ -640,6 +640,14 @@ fn test_tar<R: Read>(
         }
     }
 
+    let mut inner = archive.into_inner();
+    if let Err(e) = read_all(&mut inner, &mut buffer) {
+        report.entries_failed += 1;
+        report
+            .errors
+            .push(format!("Outer archive stream trailer: {e:#}"));
+    }
+
     report.elapsed = started.elapsed();
     Ok(report)
 }
@@ -766,5 +774,95 @@ impl TestReport {
 
     pub fn is_healthy(&self) -> bool {
         self.entries_failed == 0 && self.errors.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::fs;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    use crate::archive::{ArchiveService, ExtractOptions, OverwriteMode};
+
+    fn build_tar_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            for &(name, data) in files {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, name, data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        tar_buf
+    }
+
+    #[test]
+    fn compressed_tar_corrupted_trailer_is_rejected_by_test_and_extract() {
+        let dir = tempdir().unwrap();
+        let service = ArchiveService::new();
+        let tar_bytes = build_tar_bytes(&[("hello.txt", b"hello tar outer trailer check\n")]);
+
+        // 1. Corrupt last 4 bytes (ISIZE) of .tar.gz after valid TAR zero blocks.
+        let tgz_path = dir.path().join("corrupt.tar.gz");
+        let mut gz_enc = GzEncoder::new(Vec::new(), Compression::default());
+        gz_enc.write_all(&tar_bytes).unwrap();
+        let mut gz_bytes = gz_enc.finish().unwrap();
+        let len = gz_bytes.len();
+        gz_bytes[len - 1] ^= 0xFF;
+        gz_bytes[len - 2] ^= 0x55;
+        fs::write(&tgz_path, &gz_bytes).unwrap();
+
+        let tgz_report = super::test_archive(&tgz_path, None);
+        assert!(
+            tgz_report.as_ref().is_err() || !tgz_report.as_ref().unwrap().is_healthy(),
+            "corrupted .tar.gz trailer unexpectedly passed test_archive"
+        );
+        let tgz_extract = service.extract_archive(
+            &tgz_path,
+            &ExtractOptions {
+                output_dir: dir.path().join("out_tgz"),
+                overwrite_mode: OverwriteMode::Overwrite,
+                ..ExtractOptions::default()
+            },
+        );
+        assert!(
+            tgz_extract.is_err(),
+            "corrupted .tar.gz trailer unexpectedly succeeded in extract_archive"
+        );
+
+        // 2. Corrupt last 4 bytes (xxHash32 content checksum) of .tar.zst after valid TAR zero blocks.
+        let tzst_path = dir.path().join("corrupt.tar.zst");
+        let mut zst_enc = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        zst_enc.include_checksum(true).unwrap();
+        zst_enc.write_all(&tar_bytes).unwrap();
+        let mut zst_bytes = zst_enc.finish().unwrap();
+        let zlen = zst_bytes.len();
+        zst_bytes[zlen - 1] ^= 0xFF;
+        fs::write(&tzst_path, &zst_bytes).unwrap();
+
+        let tzst_report = super::test_archive(&tzst_path, None);
+        assert!(
+            tzst_report.as_ref().is_err() || !tzst_report.as_ref().unwrap().is_healthy(),
+            "corrupted .tar.zst trailer unexpectedly passed test_archive"
+        );
+        let tzst_extract = service.extract_archive(
+            &tzst_path,
+            &ExtractOptions {
+                output_dir: dir.path().join("out_tzst"),
+                overwrite_mode: OverwriteMode::Overwrite,
+                ..ExtractOptions::default()
+            },
+        );
+        assert!(
+            tzst_extract.is_err(),
+            "corrupted .tar.zst trailer unexpectedly succeeded in extract_archive"
+        );
     }
 }

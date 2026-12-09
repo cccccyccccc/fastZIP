@@ -3,6 +3,7 @@ use std::ffi::{OsString, c_void};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -12,7 +13,7 @@ use std::thread;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ALLOCATION_INFO, FILE_END_OF_FILE_INFO, FileAllocationInfo, FileEndOfFileInfo,
-    SetFileInformationByHandle,
+    MOVEFILE_REPLACE_EXISTING, MoveFileExW, SetFileInformationByHandle,
 };
 
 pub(crate) fn normalize_fs_path(path: &Path) -> Cow<'_, Path> {
@@ -159,6 +160,34 @@ pub(crate) fn preallocate_and_set_len(file: &File, total_size: u64) -> io::Resul
         return Ok(());
     }
     file.set_len(total_size)
+}
+
+pub(crate) fn replace_file_atomic(staged: &Path, destination: &Path) -> io::Result<()> {
+    if destination.is_dir() {
+        return Err(io::Error::other(format!(
+            "Cannot replace directory with file: {}",
+            destination.display()
+        )));
+    }
+    let src_norm = normalize_fs_path(staged);
+    let dst_norm = normalize_fs_path(destination);
+    let src_w: Vec<u16> = src_norm
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst_norm
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 pub(crate) fn write_all_at(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {

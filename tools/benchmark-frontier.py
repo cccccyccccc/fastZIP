@@ -415,18 +415,26 @@ def main() -> int:
             if ext_cmd:
                 clean_dir(out_dir)
                 w = run_timed(ext_cmd)
-                ext_times = []
-                for _ in range(timed_count(w)):
-                    clean_dir(out_dir)
-                    ext_times.append(run_timed(ext_cmd))
                 sub = out_dir / src_dir.name
                 target_check = sub if sub.is_dir() else out_dir
                 en, eb, ed = dir_stats(target_check)
                 if (en, eb, ed) != (n_files, src_bytes, src_digest):
                     raise RuntimeError(
-                        f"Directory hash mismatch on {scenario} {label} ({tool}): "
+                        f"Directory hash mismatch on {scenario} {label} ({tool} warmup): "
                         f"({en},{eb},{ed[:12]}) vs ({n_files},{src_bytes},{src_digest[:12]})"
                     )
+                ext_times = []
+                for _ in range(timed_count(w)):
+                    clean_dir(out_dir)
+                    ext_times.append(run_timed(ext_cmd))
+                    sub = out_dir / src_dir.name
+                    target_check = sub if sub.is_dir() else out_dir
+                    en, eb, ed = dir_stats(target_check)
+                    if (en, eb, ed) != (n_files, src_bytes, src_digest):
+                        raise RuntimeError(
+                            f"Directory hash mismatch on {scenario} {label} ({tool}): "
+                            f"({en},{eb},{ed[:12]}) vs ({n_files},{src_bytes},{src_digest[:12]})"
+                        )
                 e_ms = statistics.median(ext_times) * 1000.0
                 record_row(scenario, f"{label} extract", tool, e_ms, mb / max(e_ms / 1000.0, 1e-6), "—")
 
@@ -473,13 +481,16 @@ def main() -> int:
             if ext_fn:
                 clean_dir(out_dir)
                 w = ext_fn()
+                exf = find_single_extracted_file(out_dir) if verify_ext_dir else (out_dir / "out.bin")
+                if sha256_file(exf) != src_sha:
+                    raise RuntimeError(f"SHA256 mismatch extracting {arc} with {tool} ({scenario} {label} warmup)!")
                 et = []
                 for _ in range(timed_count(w)):
                     clean_dir(out_dir)
                     et.append(ext_fn())
-                exf = find_single_extracted_file(out_dir) if verify_ext_dir else (out_dir / "out.bin")
-                if sha256_file(exf) != src_sha:
-                    raise RuntimeError(f"SHA256 mismatch extracting {arc} with {tool} ({scenario} {label})!")
+                    exf = find_single_extracted_file(out_dir) if verify_ext_dir else (out_dir / "out.bin")
+                    if sha256_file(exf) != src_sha:
+                        raise RuntimeError(f"SHA256 mismatch extracting {arc} with {tool} ({scenario} {label})!")
                 ems = statistics.median(et) * 1000.0
                 record_row(scenario, f"{label} extract", tool, ems, mb / max(ems / 1000.0, 1e-6), "—")
 

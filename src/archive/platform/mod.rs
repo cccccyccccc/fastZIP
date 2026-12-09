@@ -188,6 +188,23 @@ pub(crate) fn create_output_file(path: &Path, expected_size: u64) -> io::Result<
     }
 }
 
+pub(crate) fn replace_file_atomic(staged: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::replace_file_atomic(staged, destination)
+    }
+    #[cfg(not(windows))]
+    {
+        if destination.is_dir() {
+            return Err(io::Error::other(format!(
+                "Cannot replace directory with file: {}",
+                destination.display()
+            )));
+        }
+        std::fs::rename(staged, destination)
+    }
+}
+
 pub(crate) fn write_all_at(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
     #[cfg(windows)]
     {

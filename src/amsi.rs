@@ -1,13 +1,41 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 
-/// AMSI scan result.
+use windows_sys::Win32::System::Antimalware::{
+    AMSI_RESULT_BLOCKED_BY_ADMIN_END, AMSI_RESULT_BLOCKED_BY_ADMIN_START, AMSI_RESULT_DETECTED,
+};
+
+/// Maximum single-buffer scan size accepted before overflowing Win32 `AmsiScanBuffer` `u32` length
+/// or reading unbounded multi-GB archives into memory.
+pub const AMSI_MAX_SCAN_BYTES: usize = 256 * 1024 * 1024;
+
+/// Windows AMSI scan outcome with explicit policy, size, and failure states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AmsiResult {
-    /// The file is clean.
+    /// Scanned cleanly without malware detection or policy block.
     Clean,
-    /// Malware detected.
-    Detected,
+    /// Blocked by Windows Defender / administrator policy (`16384..=20479`).
+    BlockedByPolicy(i32),
+    /// Malware detected (`>= 32768`).
+    Detected(i32),
+    /// Payload exceeds the maximum supported AMSI buffer limit.
+    TooLarge { len: u64, max: usize },
+    /// AMSI initialization or session creation failed.
+    Unavailable,
+    /// `AmsiScanBuffer` failed with a non-zero `HRESULT`.
+    ScanFailed(i32),
+}
+
+/// Classifies a raw Win32 `AMSI_RESULT` score per Microsoft's documented ranges.
+pub fn classify_amsi_raw_result(raw: i32) -> AmsiResult {
+    if raw >= AMSI_RESULT_DETECTED {
+        AmsiResult::Detected(raw)
+    } else if (AMSI_RESULT_BLOCKED_BY_ADMIN_START..=AMSI_RESULT_BLOCKED_BY_ADMIN_END).contains(&raw)
+    {
+        AmsiResult::BlockedByPolicy(raw)
+    } else {
+        AmsiResult::Clean
+    }
 }
 
 /// Windows AMSI session handle wrapper.
@@ -48,8 +76,21 @@ impl AmsiSession {
         Some(AmsiSession { context, session })
     }
 
-    /// Scan a buffer. Returns `AmsiResult::Detected` if malware is found.
+    /// Scan a buffer, failing closed on oversized inputs or Win32 API errors.
     pub fn scan(&self, content_name: &str, data: &[u8]) -> AmsiResult {
+        if data.len() > AMSI_MAX_SCAN_BYTES {
+            return AmsiResult::TooLarge {
+                len: data.len() as u64,
+                max: AMSI_MAX_SCAN_BYTES,
+            };
+        }
+        let Ok(len_u32) = u32::try_from(data.len()) else {
+            return AmsiResult::TooLarge {
+                len: data.len() as u64,
+                max: AMSI_MAX_SCAN_BYTES,
+            };
+        };
+
         let name: Vec<u16> = OsStr::new(content_name)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -60,7 +101,7 @@ impl AmsiSession {
             windows_sys::Win32::System::Antimalware::AmsiScanBuffer(
                 self.context,
                 data.as_ptr() as *const std::ffi::c_void,
-                data.len() as u32,
+                len_u32,
                 name.as_ptr(),
                 self.session,
                 &mut result,
@@ -68,15 +109,10 @@ impl AmsiSession {
         };
 
         if hr != 0 {
-            // HRESULT error — treat as undetected (fail open for usability)
-            return AmsiResult::Clean;
+            return AmsiResult::ScanFailed(hr);
         }
 
-        if result == windows_sys::Win32::System::Antimalware::AMSI_RESULT_DETECTED {
-            AmsiResult::Detected
-        } else {
-            AmsiResult::Clean
-        }
+        classify_amsi_raw_result(result)
     }
 }
 
@@ -95,5 +131,36 @@ impl Drop for AmsiSession {
                 windows_sys::Win32::System::Antimalware::AmsiUninitialize(self.context);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_amsi_raw_result_covers_clean_policy_and_detected_ranges() {
+        assert_eq!(classify_amsi_raw_result(0), AmsiResult::Clean);
+        assert_eq!(classify_amsi_raw_result(1), AmsiResult::Clean);
+        assert_eq!(
+            classify_amsi_raw_result(AMSI_RESULT_BLOCKED_BY_ADMIN_START),
+            AmsiResult::BlockedByPolicy(AMSI_RESULT_BLOCKED_BY_ADMIN_START)
+        );
+        assert_eq!(
+            classify_amsi_raw_result(16388),
+            AmsiResult::BlockedByPolicy(16388)
+        );
+        assert_eq!(
+            classify_amsi_raw_result(AMSI_RESULT_BLOCKED_BY_ADMIN_END),
+            AmsiResult::BlockedByPolicy(AMSI_RESULT_BLOCKED_BY_ADMIN_END)
+        );
+        assert_eq!(
+            classify_amsi_raw_result(AMSI_RESULT_DETECTED),
+            AmsiResult::Detected(AMSI_RESULT_DETECTED)
+        );
+        assert_eq!(
+            classify_amsi_raw_result(40_000),
+            AmsiResult::Detected(40_000)
+        );
     }
 }

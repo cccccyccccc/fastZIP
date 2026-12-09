@@ -1,7 +1,9 @@
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use crc32fast::Hasher as Crc32Hasher;
 use flate2::read::MultiGzDecoder;
@@ -23,6 +25,12 @@ const RAPID_SEARCH_WINDOW_BYTES: usize = 512 * 1024;
 /// Trial output bytes decoded at each candidate bit offset to confirm a genuine block boundary.
 const RAPID_TRIAL_VERIFY_BYTES: usize = 32 * 1024;
 const DEFLATE_WINDOW_BYTES: usize = 32 * 1024;
+/// Global in-flight uncompressed byte budget across speculative rapid waves and writer queues.
+const RAPID_MAX_INFLIGHT_BYTES: usize = 128 * 1024 * 1024;
+/// Upper bound on uncompressed bytes buffered for any single speculative chunk before streaming fallback.
+const RAPID_MAX_CHUNK_DECODED_BYTES: usize = 64 * 1024 * 1024;
+const RAPID_MIN_CHUNK_DECODED_BYTES: usize = 8 * 1024 * 1024;
+const RAPID_MAX_WAVE_CHUNKS: usize = 16;
 
 const LITLEN_PRIMARY_BITS: usize = 11;
 const LITLEN_PRIMARY_SIZE: usize = 1 << LITLEN_PRIMARY_BITS;
@@ -997,21 +1005,71 @@ fn copy_match_u16_wild(out: &mut Vec<u16>, distance: usize, match_len: usize) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkDecodeError {
+    Corrupt,
+    BudgetExceeded,
+    Canceled,
+}
+
+impl ChunkDecodeError {
+    fn map_io(self) -> io::Error {
+        match self {
+            Self::Canceled => io::Error::new(io::ErrorKind::Interrupted, "Operation canceled"),
+            Self::BudgetExceeded => io::Error::other("Speculative DEFLATE byte budget exceeded"),
+            Self::Corrupt => io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RapidGzipReader speculative DEFLATE decode failed",
+            ),
+        }
+    }
+}
+
+impl From<()> for ChunkDecodeError {
+    fn from(_: ()) -> Self {
+        Self::Corrupt
+    }
+}
+
+struct ChunkDecodeOutput<T> {
+    payload: T,
+    end_pos: usize,
+    hit_bfinal: bool,
+}
+
+#[inline(always)]
+fn check_decode_limits(
+    out_len: usize,
+    max_out_bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<(), ChunkDecodeError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ChunkDecodeError::Canceled);
+    }
+    if out_len > max_out_bytes {
+        return Err(ChunkDecodeError::BudgetExceeded);
+    }
+    Ok(())
+}
+
 fn decode_concrete_from_reader(
     reader: &mut BitReader<'_>,
     stop_bit_opt: Option<usize>,
     out: &mut Vec<u8>,
-) -> Result<usize, ()> {
+    max_out_bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<(usize, bool), ChunkDecodeError> {
     let fast_limit = reader.data.len().saturating_sub(16);
 
     loop {
+        check_decode_limits(out.len(), max_out_bytes, cancel)?;
         if let Some(stop_bit) = stop_bit_opt {
             let pos = reader.current_bit_pos();
             if pos == stop_bit {
-                return Ok(pos);
+                return Ok((pos, false));
             }
             if pos > stop_bit {
-                return Err(());
+                return Err(ChunkDecodeError::Corrupt);
             }
         }
 
@@ -1025,8 +1083,13 @@ fn decode_concrete_from_reader(
                 let len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]);
                 let nlen = u16::from_le_bytes([len_bytes[2], len_bytes[3]]);
                 if len ^ nlen != 0xFFFF {
-                    return Err(());
+                    return Err(ChunkDecodeError::Corrupt);
                 }
+                check_decode_limits(
+                    out.len().saturating_add(len as usize),
+                    max_out_bytes,
+                    cancel,
+                )?;
                 let raw = reader.read_aligned_slice(len as usize)?;
                 out.extend_from_slice(raw);
             }
@@ -1042,7 +1105,12 @@ fn decode_concrete_from_reader(
 
                 // Fast loop: 0 refill branches, double-literal 11-bit LUT, wildcopy LZ77.
                 let mut hit_eob = false;
+                let mut iter_count = 0u32;
                 while reader.byte_pos < fast_limit {
+                    iter_count = iter_count.wrapping_add(1);
+                    if (iter_count & 0x3FFF) == 0 {
+                        check_decode_limits(out.len(), max_out_bytes, cancel)?;
+                    }
                     reader.refill_fast();
                     let entry = litlen.primary_packed[(reader.buf & LITLEN_PRIMARY_MASK) as usize];
                     if (entry & 0x4000_0000) != 0 {
@@ -1056,7 +1124,7 @@ fn decode_concrete_from_reader(
 
                     let sym = if (entry & 0x8000_0000) == 0 {
                         if entry == 0 {
-                            return Err(());
+                            return Err(ChunkDecodeError::Corrupt);
                         }
                         let len = entry >> 16;
                         reader.buf >>= len;
@@ -1074,7 +1142,7 @@ fn decode_concrete_from_reader(
                     } else {
                         let len_idx = (sym as usize).saturating_sub(257);
                         if len_idx >= LEN_BASE.len() {
-                            return Err(());
+                            return Err(ChunkDecodeError::Corrupt);
                         }
                         let add_len = reader.read_bits_unchecked(LEN_EXTRA[len_idx] as u32);
                         let match_len = LEN_BASE[len_idx] as usize + add_len as usize;
@@ -1082,20 +1150,30 @@ fn decode_concrete_from_reader(
                         let dsym = dist.decode_fast(reader)?;
                         let dist_idx = dsym as usize;
                         if dist_idx >= DIST_BASE.len() {
-                            return Err(());
+                            return Err(ChunkDecodeError::Corrupt);
                         }
                         let add_dist = reader.read_bits_unchecked(DIST_EXTRA[dist_idx] as u32);
                         let distance = DIST_BASE[dist_idx] as usize + add_dist as usize;
                         if distance > out.len() {
-                            return Err(());
+                            return Err(ChunkDecodeError::Corrupt);
                         }
+                        check_decode_limits(
+                            out.len().saturating_add(match_len),
+                            max_out_bytes,
+                            cancel,
+                        )?;
                         copy_match_u8_wild(out, distance, match_len);
                     }
                 }
 
                 // Tail slow path: exact bit bounds near end of stream.
                 if !hit_eob {
+                    let mut slow_iter = 0u32;
                     loop {
+                        slow_iter = slow_iter.wrapping_add(1);
+                        if (slow_iter & 0xFFF) == 0 {
+                            check_decode_limits(out.len(), max_out_bytes, cancel)?;
+                        }
                         let sym = litlen.decode_single_safe(reader)?;
                         if sym < 256 {
                             out.push(sym as u8);
@@ -1104,7 +1182,7 @@ fn decode_concrete_from_reader(
                         } else {
                             let len_idx = (sym as usize).saturating_sub(257);
                             if len_idx >= LEN_BASE.len() {
-                                return Err(());
+                                return Err(ChunkDecodeError::Corrupt);
                             }
                             let add_len = reader.read_bits(LEN_EXTRA[len_idx] as u32)?;
                             let match_len = LEN_BASE[len_idx] as usize + add_len as usize;
@@ -1112,27 +1190,29 @@ fn decode_concrete_from_reader(
                             let dsym = dist.decode(reader)?;
                             let dist_idx = dsym as usize;
                             if dist_idx >= DIST_BASE.len() {
-                                return Err(());
+                                return Err(ChunkDecodeError::Corrupt);
                             }
                             let add_dist = reader.read_bits(DIST_EXTRA[dist_idx] as u32)?;
                             let distance = DIST_BASE[dist_idx] as usize + add_dist as usize;
                             if distance > out.len() {
-                                return Err(());
+                                return Err(ChunkDecodeError::Corrupt);
                             }
+                            check_decode_limits(
+                                out.len().saturating_add(match_len),
+                                max_out_bytes,
+                                cancel,
+                            )?;
                             copy_match_u8_wild(out, distance, match_len);
                         }
                     }
                 }
             }
-            _ => return Err(()),
+            _ => return Err(ChunkDecodeError::Corrupt),
         }
 
         if bfinal {
-            if stop_bit_opt.is_some() {
-                return Err(());
-            }
             reader.align_to_byte();
-            return Ok(reader.current_bit_pos() / 8);
+            return Ok((reader.current_bit_pos() / 8, true));
         }
     }
 }
@@ -1141,7 +1221,9 @@ fn decode_concrete_chunk(
     deflate_data: &[u8],
     start_bit: usize,
     stop_bit_opt: Option<usize>,
-) -> Result<(Vec<u8>, usize), ()> {
+    max_out_bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<ChunkDecodeOutput<Vec<u8>>, ChunkDecodeError> {
     let mut reader = BitReader::new_at_bit(deflate_data, start_bit);
     let est_cap = match stop_bit_opt {
         Some(stop_bit) => ((stop_bit - start_bit) / 8)
@@ -1149,9 +1231,14 @@ fn decode_concrete_chunk(
             .max(64 * 1024),
         None => ((deflate_data.len() - start_bit / 8) * 3).max(64 * 1024),
     };
-    let mut out = Vec::with_capacity(est_cap.min(16 * 1024 * 1024));
-    let end_pos = decode_concrete_from_reader(&mut reader, stop_bit_opt, &mut out)?;
-    Ok((out, end_pos))
+    let mut out = Vec::with_capacity(est_cap.min(max_out_bytes).min(16 * 1024 * 1024));
+    let (end_pos, hit_bfinal) =
+        decode_concrete_from_reader(&mut reader, stop_bit_opt, &mut out, max_out_bytes, cancel)?;
+    Ok(ChunkDecodeOutput {
+        payload: out,
+        end_pos,
+        hit_bfinal,
+    })
 }
 
 struct SpeculativeChunk {
@@ -1177,7 +1264,9 @@ fn decode_speculative_chunk(
     deflate_data: &[u8],
     start_bit: usize,
     stop_bit_opt: Option<usize>,
-) -> Result<(SpeculativeChunk, usize), ()> {
+    max_out_bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<ChunkDecodeOutput<SpeculativeChunk>, ChunkDecodeError> {
     let mut reader = BitReader::new_at_bit(deflate_data, start_bit);
     let fast_limit = deflate_data.len().saturating_sub(16);
     let est_cap = match stop_bit_opt {
@@ -1186,24 +1275,26 @@ fn decode_speculative_chunk(
             .max(64 * 1024),
         None => ((deflate_data.len() - start_bit / 8) * 3).max(64 * 1024),
     };
-    let mut out = Vec::with_capacity(est_cap.min(16 * 1024 * 1024));
+    let mut out = Vec::with_capacity(est_cap.min(max_out_bytes).min(16 * 1024 * 1024));
     let mut last_unknown_idx: Option<usize> = None;
 
     loop {
+        check_decode_limits(out.len(), max_out_bytes, cancel)?;
         if let Some(stop_bit) = stop_bit_opt {
             let pos = reader.current_bit_pos();
             if pos == stop_bit {
-                return Ok((
-                    SpeculativeChunk {
+                return Ok(ChunkDecodeOutput {
+                    payload: SpeculativeChunk {
                         prefix_u16: out,
                         suffix_u8: Vec::new(),
                         suffix_seed_len: 0,
                     },
-                    pos,
-                ));
+                    end_pos: pos,
+                    hit_bfinal: false,
+                });
             }
             if pos > stop_bit {
-                return Err(());
+                return Err(ChunkDecodeError::Corrupt);
             }
         }
 
@@ -1217,15 +1308,25 @@ fn decode_speculative_chunk(
                 debug_assert!(sym < 256);
                 suffix_u8.push(sym as u8);
             }
-            let end_pos = decode_concrete_from_reader(&mut reader, stop_bit_opt, &mut suffix_u8)?;
-            return Ok((
-                SpeculativeChunk {
+            let remaining_budget = max_out_bytes
+                .saturating_sub(out.len())
+                .saturating_add(DEFLATE_WINDOW_BYTES);
+            let (end_pos, hit_bfinal) = decode_concrete_from_reader(
+                &mut reader,
+                stop_bit_opt,
+                &mut suffix_u8,
+                remaining_budget,
+                cancel,
+            )?;
+            return Ok(ChunkDecodeOutput {
+                payload: SpeculativeChunk {
                     prefix_u16: out,
                     suffix_u8,
                     suffix_seed_len: DEFLATE_WINDOW_BYTES,
                 },
                 end_pos,
-            ));
+                hit_bfinal,
+            });
         }
 
         let hdr = reader.read_bits(3)?;
@@ -1238,8 +1339,13 @@ fn decode_speculative_chunk(
                 let len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]);
                 let nlen = u16::from_le_bytes([len_bytes[2], len_bytes[3]]);
                 if len ^ nlen != 0xFFFF {
-                    return Err(());
+                    return Err(ChunkDecodeError::Corrupt);
                 }
+                check_decode_limits(
+                    out.len().saturating_add(len as usize),
+                    max_out_bytes,
+                    cancel,
+                )?;
                 let raw = reader.read_aligned_slice(len as usize)?;
                 out.reserve(raw.len());
                 for &b in raw {
@@ -1257,7 +1363,12 @@ fn decode_speculative_chunk(
                 };
 
                 let mut hit_eob = false;
+                let mut iter_count = 0u32;
                 while reader.byte_pos < fast_limit {
+                    iter_count = iter_count.wrapping_add(1);
+                    if (iter_count & 0x3FFF) == 0 {
+                        check_decode_limits(out.len(), max_out_bytes, cancel)?;
+                    }
                     reader.refill_fast();
                     let entry = litlen.primary_packed[(reader.buf & LITLEN_PRIMARY_MASK) as usize];
                     if (entry & 0x4000_0000) != 0 {
@@ -1271,7 +1382,7 @@ fn decode_speculative_chunk(
 
                     let sym = if (entry & 0x8000_0000) == 0 {
                         if entry == 0 {
-                            return Err(());
+                            return Err(ChunkDecodeError::Corrupt);
                         }
                         let len = entry >> 16;
                         reader.buf >>= len;
@@ -1289,7 +1400,7 @@ fn decode_speculative_chunk(
                     } else {
                         let len_idx = (sym as usize).saturating_sub(257);
                         if len_idx >= LEN_BASE.len() {
-                            return Err(());
+                            return Err(ChunkDecodeError::Corrupt);
                         }
                         let add_len = reader.read_bits_unchecked(LEN_EXTRA[len_idx] as u32);
                         let match_len = LEN_BASE[len_idx] as usize + add_len as usize;
@@ -1297,13 +1408,18 @@ fn decode_speculative_chunk(
                         let dsym = dist.decode_fast(&mut reader)?;
                         let dist_idx = dsym as usize;
                         if dist_idx >= DIST_BASE.len() {
-                            return Err(());
+                            return Err(ChunkDecodeError::Corrupt);
                         }
                         let add_dist = reader.read_bits_unchecked(DIST_EXTRA[dist_idx] as u32);
                         let distance = DIST_BASE[dist_idx] as usize + add_dist as usize;
                         if distance > out.len() + DEFLATE_WINDOW_BYTES {
-                            return Err(());
+                            return Err(ChunkDecodeError::Corrupt);
                         }
+                        check_decode_limits(
+                            out.len().saturating_add(match_len),
+                            max_out_bytes,
+                            cancel,
+                        )?;
 
                         let mut rem = match_len;
                         if distance > out.len() {
@@ -1325,7 +1441,12 @@ fn decode_speculative_chunk(
                 }
 
                 if !hit_eob {
+                    let mut slow_iter = 0u32;
                     loop {
+                        slow_iter = slow_iter.wrapping_add(1);
+                        if (slow_iter & 0xFFF) == 0 {
+                            check_decode_limits(out.len(), max_out_bytes, cancel)?;
+                        }
                         let sym = litlen.decode_single_safe(&mut reader)?;
                         if sym < 256 {
                             out.push(sym);
@@ -1334,7 +1455,7 @@ fn decode_speculative_chunk(
                         } else {
                             let len_idx = (sym as usize).saturating_sub(257);
                             if len_idx >= LEN_BASE.len() {
-                                return Err(());
+                                return Err(ChunkDecodeError::Corrupt);
                             }
                             let add_len = reader.read_bits(LEN_EXTRA[len_idx] as u32)?;
                             let match_len = LEN_BASE[len_idx] as usize + add_len as usize;
@@ -1342,13 +1463,18 @@ fn decode_speculative_chunk(
                             let dsym = dist.decode(&mut reader)?;
                             let dist_idx = dsym as usize;
                             if dist_idx >= DIST_BASE.len() {
-                                return Err(());
+                                return Err(ChunkDecodeError::Corrupt);
                             }
                             let add_dist = reader.read_bits(DIST_EXTRA[dist_idx] as u32)?;
                             let distance = DIST_BASE[dist_idx] as usize + add_dist as usize;
                             if distance > out.len() + DEFLATE_WINDOW_BYTES {
-                                return Err(());
+                                return Err(ChunkDecodeError::Corrupt);
                             }
+                            check_decode_limits(
+                                out.len().saturating_add(match_len),
+                                max_out_bytes,
+                                cancel,
+                            )?;
 
                             let mut rem = match_len;
                             if distance > out.len() {
@@ -1370,22 +1496,20 @@ fn decode_speculative_chunk(
                     }
                 }
             }
-            _ => return Err(()),
+            _ => return Err(ChunkDecodeError::Corrupt),
         }
 
         if bfinal {
-            if stop_bit_opt.is_some() {
-                return Err(());
-            }
             reader.align_to_byte();
-            return Ok((
-                SpeculativeChunk {
+            return Ok(ChunkDecodeOutput {
+                payload: SpeculativeChunk {
                     prefix_u16: out,
                     suffix_u8: Vec::new(),
                     suffix_seed_len: 0,
                 },
-                reader.current_bit_pos() / 8,
-            ));
+                end_pos: reader.current_bit_pos() / 8,
+                hit_bfinal: true,
+            });
         }
     }
 }
@@ -1652,11 +1776,89 @@ fn prepare_deflate_chunks(
     Some(ranges)
 }
 
+enum RapidWaveError {
+    Fallback,
+    Io(io::Error),
+}
+
+struct Stage1WaveResult {
+    chunks: Vec<DecodedWaveChunk>,
+    deflate_end_byte: Option<usize>,
+    chunks_consumed: usize,
+}
+
+fn per_chunk_byte_budget(wave_len: usize) -> usize {
+    (RAPID_MAX_INFLIGHT_BYTES / wave_len.max(1))
+        .clamp(RAPID_MIN_CHUNK_DECODED_BYTES, RAPID_MAX_CHUNK_DECODED_BYTES)
+}
+
+fn run_stage1_wave(
+    deflate_data: &[u8],
+    ranges: &[(usize, Option<usize>)],
+    is_first_global: bool,
+    max_chunk_bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<Stage1WaveResult, ChunkDecodeError> {
+    let raw_results: Vec<Result<ChunkDecodeOutput<DecodedWaveChunk>, ChunkDecodeError>> = ranges
+        .par_iter()
+        .enumerate()
+        .map(|(local_idx, &(start_bit, stop_bit))| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ChunkDecodeError::Canceled);
+            }
+            if is_first_global && local_idx == 0 {
+                decode_concrete_chunk(deflate_data, start_bit, stop_bit, max_chunk_bytes, cancel)
+                    .map(|out| ChunkDecodeOutput {
+                        payload: DecodedWaveChunk::Concrete(out.payload),
+                        end_pos: out.end_pos,
+                        hit_bfinal: out.hit_bfinal,
+                    })
+            } else {
+                decode_speculative_chunk(deflate_data, start_bit, stop_bit, max_chunk_bytes, cancel)
+                    .map(|out| ChunkDecodeOutput {
+                        payload: DecodedWaveChunk::Speculative(out.payload),
+                        end_pos: out.end_pos,
+                        hit_bfinal: out.hit_bfinal,
+                    })
+            }
+        })
+        .collect();
+
+    let mut chunks = Vec::with_capacity(raw_results.len());
+    let mut deflate_end_byte = None;
+    let mut chunks_consumed = raw_results.len();
+    for (idx, item_res) in raw_results.into_iter().enumerate() {
+        let item = item_res?;
+        chunks.push(item.payload);
+        if item.hit_bfinal {
+            deflate_end_byte = Some(item.end_pos);
+            chunks_consumed = idx + 1;
+            break;
+        }
+    }
+    Ok(Stage1WaveResult {
+        chunks,
+        deflate_end_byte,
+        chunks_consumed,
+    })
+}
+
+fn next_adaptive_wave_size(current: usize, observed_wave_bytes: usize, max_chunks: usize) -> usize {
+    if observed_wave_bytes > RAPID_MAX_INFLIGHT_BYTES / 2 {
+        (current / 2).max(2)
+    } else if observed_wave_bytes < RAPID_MAX_INFLIGHT_BYTES / 6 && current < max_chunks {
+        (current * 2).min(max_chunks)
+    } else {
+        current
+    }
+}
+
 struct RapidWaveDecoder<'a> {
     deflate_data: &'a [u8],
     ranges: Vec<(usize, Option<usize>)>,
     cursor: usize,
     wave_size: usize,
+    max_wave_size: usize,
     window: WindowRing,
     deflate_end_byte: Option<usize>,
 }
@@ -1664,86 +1866,92 @@ struct RapidWaveDecoder<'a> {
 impl<'a> RapidWaveDecoder<'a> {
     fn new(deflate_data: &'a [u8], threads: usize) -> Option<Self> {
         let ranges = prepare_deflate_chunks(deflate_data, threads)?;
-        let wave_size = threads.clamp(2, 32).saturating_mul(2);
+        let max_wave_size = threads.clamp(2, RAPID_MAX_WAVE_CHUNKS);
         Some(Self {
             deflate_data,
             ranges,
             cursor: 0,
-            wave_size,
+            wave_size: max_wave_size,
+            max_wave_size,
             window: WindowRing::zeroed(),
             deflate_end_byte: None,
         })
     }
 
-    fn total_chunks(&self) -> usize {
-        self.ranges.len()
-    }
-
-    /// Decodes the next wave in parallel and resolves all speculative symbols into concrete `Vec<u8>`s
-    /// alongside per-chunk CRCs computed in parallel across all cores.
+    /// Decodes the next wave under an explicit in-flight byte budget and resolves all speculative
+    /// symbols into concrete `Vec<u8>`s alongside per-chunk CRCs computed in parallel across all cores.
     fn next_wave(
         &mut self,
         should_cancel: &mut impl FnMut() -> bool,
-    ) -> Result<Option<Vec<(Vec<u8>, Crc32Hasher)>>, io::Error> {
+    ) -> Result<Option<Vec<(Vec<u8>, Crc32Hasher)>>, RapidWaveError> {
         if self.cursor >= self.ranges.len() {
             return Ok(None);
         }
         if should_cancel() {
-            return Err(io::Error::new(
+            return Err(RapidWaveError::Io(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "Operation canceled",
-            ));
+            )));
         }
 
         let end = (self.cursor + self.wave_size).min(self.ranges.len());
         let wave_ranges = &self.ranges[self.cursor..end];
         let is_first_global = self.cursor == 0;
-        let last_global = self.ranges.len() - 1;
-        let base_idx = self.cursor;
+        let max_chunk_bytes = per_chunk_byte_budget(wave_ranges.len());
+        let cancel = AtomicBool::new(false);
 
-        let stage1: Result<Vec<(DecodedWaveChunk, usize)>, ()> = wave_ranges
-            .par_iter()
-            .enumerate()
-            .map(|(local_idx, &(start_bit, stop_bit))| {
-                if is_first_global && local_idx == 0 {
-                    let (bytes, end_pos) =
-                        decode_concrete_chunk(self.deflate_data, start_bit, stop_bit)?;
-                    Ok((DecodedWaveChunk::Concrete(bytes), end_pos))
-                } else {
-                    let (spec, end_pos) =
-                        decode_speculative_chunk(self.deflate_data, start_bit, stop_bit)?;
-                    Ok((DecodedWaveChunk::Speculative(spec), end_pos))
-                }
-            })
-            .collect();
-
-        let raw_chunks = match stage1 {
+        let stage1 = match run_stage1_wave(
+            self.deflate_data,
+            wave_ranges,
+            is_first_global,
+            max_chunk_bytes,
+            &cancel,
+        ) {
             Ok(v) => v,
-            Err(()) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Speculative DEFLATE block decode verification failed",
-                ));
+            Err(ChunkDecodeError::Canceled) => {
+                return Err(RapidWaveError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Operation canceled",
+                )));
+            }
+            Err(ChunkDecodeError::Corrupt | ChunkDecodeError::BudgetExceeded) => {
+                return Err(RapidWaveError::Fallback);
             }
         };
 
-        if base_idx + raw_chunks.len() - 1 == last_global {
-            self.deflate_end_byte = Some(raw_chunks[raw_chunks.len() - 1].1);
+        if should_cancel() {
+            return Err(RapidWaveError::Io(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Operation canceled",
+            )));
         }
 
-        let mut initial_wins = Vec::with_capacity(raw_chunks.len());
-        for (chunk, _) in &raw_chunks {
+        if let Some(end_pos) = stage1.deflate_end_byte {
+            self.deflate_end_byte = Some(end_pos);
+            self.cursor = self.ranges.len();
+        } else {
+            self.cursor += stage1.chunks_consumed;
+        }
+
+        let mut wave_bytes = 0usize;
+        let mut initial_wins = Vec::with_capacity(stage1.chunks.len());
+        for chunk in &stage1.chunks {
+            wave_bytes = wave_bytes.saturating_add(chunk.len());
             initial_wins.push(self.window);
             match chunk {
                 DecodedWaveChunk::Concrete(bytes) => self.window.advance_concrete(bytes),
                 DecodedWaveChunk::Speculative(spec) => self.window.advance_speculative_chunk(spec),
             }
         }
+        if wave_bytes > RAPID_MAX_INFLIGHT_BYTES {
+            return Err(RapidWaveError::Fallback);
+        }
 
-        let resolved: Vec<(Vec<u8>, Crc32Hasher)> = raw_chunks
+        let resolved: Vec<(Vec<u8>, Crc32Hasher)> = stage1
+            .chunks
             .into_par_iter()
             .zip(initial_wins.into_par_iter())
-            .map(|((chunk, _), win)| match chunk {
+            .map(|(chunk, win)| match chunk {
                 DecodedWaveChunk::Concrete(bytes) => {
                     let mut h = Crc32Hasher::new();
                     h.update(&bytes);
@@ -1759,12 +1967,12 @@ impl<'a> RapidWaveDecoder<'a> {
             })
             .collect();
 
-        self.cursor = end;
+        self.wave_size = next_adaptive_wave_size(self.wave_size, wave_bytes, self.max_wave_size);
         Ok(Some(resolved))
     }
 }
 
-fn decode_all_crc_total(decoder: &mut RapidWaveDecoder<'_>) -> Result<(u64, u32), io::Error> {
+fn decode_all_crc_total(decoder: &mut RapidWaveDecoder<'_>) -> Result<(u64, u32), RapidWaveError> {
     let mut total_bytes = 0u64;
     let mut total_crc = Crc32Hasher::new();
     while let Some(wave) = decoder.next_wave(&mut || false)? {
@@ -1776,46 +1984,98 @@ fn decode_all_crc_total(decoder: &mut RapidWaveDecoder<'_>) -> Result<(u64, u32)
     Ok((total_bytes, total_crc.finalize()))
 }
 
-/// Tests an arbitrary single-member `.gz` stream via 2-stage speculative parallel Inflate.
+fn verify_gzip_member_trailer(
+    mmap: &[u8],
+    deflate_start: usize,
+    deflate_end_byte: Option<usize>,
+    member_bytes: u64,
+    actual_crc: u32,
+) -> io::Result<usize> {
+    let Some(end_rel) = deflate_end_byte else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Incomplete DEFLATE stream in GZIP archive",
+        ));
+    };
+    let trailer_start = deflate_start + end_rel;
+    let member_end = trailer_start + 8;
+    if member_end > mmap.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "GZIP stream truncated before trailer",
+        ));
+    }
+    let trailer = &mmap[trailer_start..member_end];
+    let expected_crc = u32::from_le_bytes(trailer[..4].try_into().unwrap());
+    let expected_isize = u32::from_le_bytes(trailer[4..8].try_into().unwrap());
+    if actual_crc != expected_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GZIP CRC32 mismatch",
+        ));
+    }
+    if (member_bytes & 0xffff_ffff) as u32 != expected_isize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GZIP ISIZE mismatch",
+        ));
+    }
+    Ok(member_end)
+}
+
+/// Tests an arbitrary single- or multi-member `.gz` stream via 2-stage speculative parallel Inflate.
 pub(crate) fn try_test_external_gzip_rapid(mmap: &[u8]) -> Option<io::Result<u64>> {
     let threads = crate::archive::parallel_stream::parallel_decode_threads();
     let deflate_start = parse_gzip_member_header(mmap, 0)?;
     let deflate_slice = &mmap[deflate_start..mmap.len() - 8];
     let mut decoder = RapidWaveDecoder::new(deflate_slice, threads)?;
 
-    let Ok((total_bytes, actual_crc)) = decode_all_crc_total(&mut decoder) else {
-        return None;
+    let (mut total_bytes, actual_crc) = match decode_all_crc_total(&mut decoder) {
+        Ok(res) => res,
+        Err(RapidWaveError::Fallback) => return None,
+        Err(RapidWaveError::Io(err)) => return Some(Err(err)),
     };
-    let end_rel = decoder.deflate_end_byte?;
-    if deflate_start + end_rel + 8 != mmap.len() {
-        return None;
+
+    let member_end = match verify_gzip_member_trailer(
+        mmap,
+        deflate_start,
+        decoder.deflate_end_byte,
+        total_bytes,
+        actual_crc,
+    ) {
+        Ok(end) => end,
+        Err(err) => return Some(Err(err)),
+    };
+
+    if member_end < mmap.len() {
+        let mut tail = MultiGzDecoder::new(io::Cursor::new(&mmap[member_end..]));
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match tail.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => total_bytes = total_bytes.saturating_add(n as u64),
+                Err(err) => return Some(Err(err)),
+            }
+        }
     }
 
-    let trailer = &mmap[mmap.len() - 8..];
-    let expected_crc = u32::from_le_bytes(trailer[..4].try_into().ok()?);
-    let expected_isize = u32::from_le_bytes(trailer[4..8].try_into().ok()?);
-    if actual_crc != expected_crc {
-        return Some(Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "GZIP CRC32 mismatch",
-        )));
-    }
-    if (total_bytes & 0xffff_ffff) as u32 != expected_isize {
-        return Some(Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "GZIP ISIZE mismatch",
-        )));
-    }
     Some(Ok(total_bytes))
 }
 
-/// Extracts an arbitrary single-member `.gz` stream to `destination` via 2-stage speculative
-/// parallel Inflate overlapped with a dedicated buffered sequential disk writer thread.
+/// Extracts an arbitrary single- or multi-member `.gz` stream to `destination` via 2-stage
+/// speculative parallel Inflate overlapped with a byte-budgeted sequential disk writer thread.
 pub(crate) fn try_extract_external_gzip_rapid(
     mmap: &[u8],
     destination: &Path,
     should_cancel: &mut impl FnMut() -> bool,
 ) -> Option<io::Result<u64>> {
+    struct WriterByteBudget {
+        queued_bytes: usize,
+        closed: bool,
+    }
+
+    const WRITER_MAX_QUEUED_BYTES: usize = RAPID_MAX_INFLIGHT_BYTES / 2;
+
     let threads = crate::archive::parallel_stream::parallel_decode_threads();
     let deflate_start = parse_gzip_member_header(mmap, 0)?;
     let deflate_slice = &mmap[deflate_start..mmap.len() - 8];
@@ -1823,54 +2083,105 @@ pub(crate) fn try_extract_external_gzip_rapid(
 
     let first_wave = match decoder.next_wave(should_cancel) {
         Ok(Some(w)) => w,
-        Ok(None) => return None,
-        Err(err) if err.kind() == io::ErrorKind::Interrupted => return Some(Err(err)),
-        Err(_) => return None,
+        Ok(None) | Err(RapidWaveError::Fallback) => return None,
+        Err(RapidWaveError::Io(err)) => return Some(Err(err)),
     };
-
-    if decoder.cursor >= decoder.total_chunks() {
-        let Some(end_rel) = decoder.deflate_end_byte else {
-            return None;
-        };
-        if deflate_start + end_rel + 8 != mmap.len() {
-            return None;
-        }
-    }
 
     let out_file = match platform::create_output_file(destination, 0) {
         Ok(f) => f,
         Err(err) => return Some(Err(err)),
     };
-    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(decoder.wave_size.saturating_mul(2));
-    let writer_handle = thread::spawn(move || -> io::Result<()> {
+
+    let budget = Arc::new((
+        Mutex::new(WriterByteBudget {
+            queued_bytes: 0,
+            closed: false,
+        }),
+        Condvar::new(),
+    ));
+    let budget_worker = Arc::clone(&budget);
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let writer_handle = thread::spawn(move || -> io::Result<io::BufWriter<std::fs::File>> {
         let mut writer = io::BufWriter::with_capacity(4 * 1024 * 1024, out_file);
         while let Ok(buf) = rx.recv() {
-            writer.write_all(&buf)?;
+            let len = buf.len();
+            let write_res = writer.write_all(&buf);
+            let (lock, cvar) = &*budget_worker;
+            if let Ok(mut guard) = lock.lock() {
+                guard.queued_bytes = guard.queued_bytes.saturating_sub(len);
+                cvar.notify_one();
+            }
+            if let Err(err) = write_res {
+                if let Ok(mut guard) = lock.lock() {
+                    guard.closed = true;
+                    cvar.notify_all();
+                }
+                return Err(err);
+            }
         }
-        writer.flush()
+        Ok(writer)
     });
 
     let mut total_bytes = 0u64;
     let mut total_crc = Crc32Hasher::new();
-    let mut run_res: io::Result<()> = Ok(());
+    let mut run_res: Result<(), RapidWaveError> = Ok(());
 
-    let mut submit_wave = |wave: Vec<(Vec<u8>, Crc32Hasher)>| -> io::Result<()> {
+    let mut submit_wave = |wave: Vec<(Vec<u8>, Crc32Hasher)>,
+                           should_cancel: &mut dyn FnMut() -> bool|
+     -> Result<(), RapidWaveError> {
         for (bytes, chunk_crc) in wave {
-            total_bytes += bytes.len() as u64;
+            let chunk_len = bytes.len();
+            let (lock, cvar) = &*budget;
+            let mut guard = lock
+                .lock()
+                .map_err(|_| RapidWaveError::Io(io::Error::other("GZIP writer budget poisoned")))?;
+            while guard.queued_bytes > 0
+                && guard.queued_bytes.saturating_add(chunk_len) > WRITER_MAX_QUEUED_BYTES
+                && !guard.closed
+            {
+                if should_cancel() {
+                    return Err(RapidWaveError::Io(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Operation canceled",
+                    )));
+                }
+                guard = cvar
+                    .wait_timeout(guard, Duration::from_millis(12))
+                    .map_err(|_| {
+                        RapidWaveError::Io(io::Error::other("GZIP writer budget wait poisoned"))
+                    })?
+                    .0;
+            }
+            if guard.closed {
+                return Err(RapidWaveError::Io(io::Error::other(
+                    "GZIP writer thread terminated unexpectedly",
+                )));
+            }
+            guard.queued_bytes = guard.queued_bytes.saturating_add(chunk_len);
+            drop(guard);
+
+            total_bytes += chunk_len as u64;
             total_crc.combine(&chunk_crc);
-            tx.send(bytes)
-                .map_err(|_| io::Error::other("GZIP writer thread terminated unexpectedly"))?;
+            if tx.send(bytes).is_err() {
+                if let Ok(mut g) = lock.lock() {
+                    g.queued_bytes = g.queued_bytes.saturating_sub(chunk_len);
+                    cvar.notify_all();
+                }
+                return Err(RapidWaveError::Io(io::Error::other(
+                    "GZIP writer thread terminated unexpectedly",
+                )));
+            }
         }
         Ok(())
     };
 
-    if let Err(err) = submit_wave(first_wave) {
+    if let Err(err) = submit_wave(first_wave, should_cancel) {
         run_res = Err(err);
     }
     while run_res.is_ok() {
         match decoder.next_wave(should_cancel) {
             Ok(Some(wave)) => {
-                if let Err(err) = submit_wave(wave) {
+                if let Err(err) = submit_wave(wave, should_cancel) {
                     run_res = Err(err);
                     break;
                 }
@@ -1884,49 +2195,78 @@ pub(crate) fn try_extract_external_gzip_rapid(
     }
 
     drop(tx);
-    let write_res = writer_handle
+    let writer_res = writer_handle
         .join()
         .unwrap_or_else(|_| Err(io::Error::other("GZIP writer thread panicked")));
 
-    if let Err(err) = run_res.and(write_res) {
-        let _ = std::fs::remove_file(destination);
-        return Some(Err(err));
-    }
+    match (run_res, writer_res) {
+        (Err(RapidWaveError::Fallback), _) => {
+            let _ = std::fs::remove_file(destination);
+            return None;
+        }
+        (Err(RapidWaveError::Io(err)), _) => {
+            let _ = std::fs::remove_file(destination);
+            return Some(Err(err));
+        }
+        (Ok(()), Err(err)) => {
+            let _ = std::fs::remove_file(destination);
+            return Some(Err(err));
+        }
+        (Ok(()), Ok(mut writer)) => {
+            let member_end = match verify_gzip_member_trailer(
+                mmap,
+                deflate_start,
+                decoder.deflate_end_byte,
+                total_bytes,
+                total_crc.finalize(),
+            ) {
+                Ok(end) => end,
+                Err(err) => {
+                    drop(writer);
+                    let _ = std::fs::remove_file(destination);
+                    return Some(Err(err));
+                }
+            };
 
-    let Some(end_rel) = decoder.deflate_end_byte else {
-        let _ = std::fs::remove_file(destination);
-        return Some(Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Incomplete DEFLATE stream in GZIP archive",
-        )));
-    };
-    if deflate_start + end_rel + 8 != mmap.len() {
-        let _ = std::fs::remove_file(destination);
-        return Some(Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Unexpected trailing bytes or multi-member GZIP in rapid extractor",
-        )));
-    }
+            if member_end < mmap.len() {
+                let mut tail = MultiGzDecoder::new(io::Cursor::new(&mmap[member_end..]));
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    if should_cancel() {
+                        drop(writer);
+                        let _ = std::fs::remove_file(destination);
+                        return Some(Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "Operation canceled",
+                        )));
+                    }
+                    match tail.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Err(err) = writer.write_all(&buf[..n]) {
+                                drop(writer);
+                                let _ = std::fs::remove_file(destination);
+                                return Some(Err(err));
+                            }
+                            total_bytes = total_bytes.saturating_add(n as u64);
+                        }
+                        Err(err) => {
+                            drop(writer);
+                            let _ = std::fs::remove_file(destination);
+                            return Some(Err(err));
+                        }
+                    }
+                }
+            }
 
-    let trailer = &mmap[mmap.len() - 8..];
-    let expected_crc = u32::from_le_bytes(trailer[..4].try_into().unwrap());
-    let expected_isize = u32::from_le_bytes(trailer[4..8].try_into().unwrap());
-    if total_crc.finalize() != expected_crc {
-        let _ = std::fs::remove_file(destination);
-        return Some(Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "GZIP CRC32 mismatch",
-        )));
+            if let Err(err) = writer.flush() {
+                drop(writer);
+                let _ = std::fs::remove_file(destination);
+                return Some(Err(err));
+            }
+            Some(Ok(total_bytes))
+        }
     }
-    if (total_bytes & 0xffff_ffff) as u32 != expected_isize {
-        let _ = std::fs::remove_file(destination);
-        return Some(Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "GZIP ISIZE mismatch",
-        )));
-    }
-
-    Some(Ok(total_bytes))
 }
 
 /// Tests an external (non-indexed) raw ZIP DEFLATE stream via 2-stage speculative parallel Inflate.
@@ -1937,8 +2277,10 @@ pub(crate) fn try_test_zip_deflate_rapid(
 ) -> Option<io::Result<()>> {
     let threads = crate::archive::parallel_stream::parallel_decode_threads();
     let mut decoder = RapidWaveDecoder::new(deflate_slice, threads)?;
-    let Ok((total_bytes, actual_crc)) = decode_all_crc_total(&mut decoder) else {
-        return None;
+    let (total_bytes, actual_crc) = match decode_all_crc_total(&mut decoder) {
+        Ok(res) => res,
+        Err(RapidWaveError::Fallback) => return None,
+        Err(RapidWaveError::Io(err)) => return Some(Err(err)),
     };
     if total_bytes != expected_uncomp {
         return Some(Err(io::Error::new(
@@ -1972,7 +2314,8 @@ pub(crate) fn try_extract_zip_deflate_rapid(
     }
     let threads = crate::archive::parallel_stream::parallel_decode_threads();
     let ranges = prepare_deflate_chunks(deflate_slice, threads)?;
-    let wave_size = threads.clamp(2, 32).saturating_mul(2);
+    let max_wave_size = threads.clamp(2, RAPID_MAX_WAVE_CHUNKS);
+    let mut wave_size = max_wave_size;
 
     #[cfg(not(unix))]
     let mut out_mmap = {
@@ -2026,23 +2369,28 @@ pub(crate) fn try_extract_zip_deflate_rapid(
 
         let end = (cursor + wave_size).min(ranges.len());
         let is_first = cursor == 0;
-        let stage1: Result<Vec<DecodedWaveChunk>, ()> = ranges[cursor..end]
-            .par_iter()
-            .enumerate()
-            .map(|(local_idx, &(start_bit, stop_bit))| {
-                if is_first && local_idx == 0 {
-                    decode_concrete_chunk(deflate_slice, start_bit, stop_bit)
-                        .map(|(b, _)| DecodedWaveChunk::Concrete(b))
-                } else {
-                    decode_speculative_chunk(deflate_slice, start_bit, stop_bit)
-                        .map(|(s, _)| DecodedWaveChunk::Speculative(s))
-                }
-            })
-            .collect();
-
-        let raw_chunks = match stage1 {
+        let max_chunk_bytes = per_chunk_byte_budget(end - cursor);
+        let cancel = AtomicBool::new(false);
+        let stage1 = match run_stage1_wave(
+            deflate_slice,
+            &ranges[cursor..end],
+            is_first,
+            max_chunk_bytes,
+            &cancel,
+        ) {
             Ok(v) => v,
-            Err(()) => {
+            Err(ChunkDecodeError::Canceled) => {
+                #[cfg(not(unix))]
+                drop(out_mmap);
+                #[cfg(unix)]
+                drop(out_sink);
+                let _ = std::fs::remove_file(destination);
+                return Some(Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Operation canceled",
+                )));
+            }
+            Err(ChunkDecodeError::Corrupt | ChunkDecodeError::BudgetExceeded) => {
                 #[cfg(not(unix))]
                 drop(out_mmap);
                 #[cfg(unix)]
@@ -2052,10 +2400,19 @@ pub(crate) fn try_extract_zip_deflate_rapid(
             }
         };
 
+        let next_cursor = if stage1.deflate_end_byte.is_some() {
+            ranges.len()
+        } else {
+            cursor + stage1.chunks_consumed
+        };
+        let raw_chunks = stage1.chunks;
+
+        let mut wave_bytes = 0usize;
         let mut placements = Vec::with_capacity(raw_chunks.len());
         for chunk in &raw_chunks {
-            let chunk_len = chunk.len() as u64;
-            let next_offset = written_offset.saturating_add(chunk_len);
+            let chunk_len = chunk.len();
+            wave_bytes = wave_bytes.saturating_add(chunk_len);
+            let next_offset = written_offset.saturating_add(chunk_len as u64);
             if next_offset > expected_uncomp {
                 #[cfg(not(unix))]
                 drop(out_mmap);
@@ -2067,13 +2424,22 @@ pub(crate) fn try_extract_zip_deflate_rapid(
                     "ZIP decompressed size exceeds central directory header",
                 )));
             }
-            placements.push((written_offset, chunk_len as usize, window));
+            placements.push((written_offset, chunk_len, window));
             written_offset = next_offset;
             match chunk {
                 DecodedWaveChunk::Concrete(b) => window.advance_concrete(b),
                 DecodedWaveChunk::Speculative(s) => window.advance_speculative_chunk(s),
             }
         }
+        if wave_bytes > RAPID_MAX_INFLIGHT_BYTES {
+            #[cfg(not(unix))]
+            drop(out_mmap);
+            #[cfg(unix)]
+            drop(out_sink);
+            let _ = std::fs::remove_file(destination);
+            return None;
+        }
+        wave_size = next_adaptive_wave_size(wave_size, wave_bytes, max_wave_size);
 
         #[cfg(not(unix))]
         let write_wave_res: io::Result<Vec<Crc32Hasher>> = {
@@ -2149,22 +2515,13 @@ pub(crate) fn try_extract_zip_deflate_rapid(
             }
         }
 
-        cursor = end;
+        cursor = next_cursor;
     }
 
     #[cfg(not(unix))]
-    if let Err(err) = out_mmap.flush() {
-        drop(out_mmap);
-        let _ = std::fs::remove_file(destination);
-        return Some(Err(err));
-    }
-    #[cfg(not(unix))]
     drop(out_mmap);
     #[cfg(unix)]
-    if let Err(err) = out_sink.into_file().sync_all() {
-        let _ = std::fs::remove_file(destination);
-        return Some(Err(err));
-    }
+    drop(out_sink);
 
     if written_offset != expected_uncomp {
         let _ = std::fs::remove_file(destination);
@@ -2226,7 +2583,7 @@ impl RapidGzipReader {
         let deflate_start = parse_gzip_member_header(&mmap, 0)?;
         let deflate_slice = &mmap[deflate_start..mmap.len() - 8];
         let ranges = prepare_deflate_chunks(deflate_slice, threads)?;
-        let wave_size = threads.clamp(2, 32).saturating_mul(2);
+        let wave_size = threads.clamp(2, RAPID_MAX_WAVE_CHUNKS);
 
         let mut reader = Self {
             mmap,
@@ -2258,47 +2615,43 @@ impl RapidGzipReader {
         let deflate_slice = &self.mmap[self.deflate_start..self.mmap.len() - 8];
         let end = (self.cursor + self.wave_size).min(self.ranges.len());
         let is_first = self.cursor == 0;
-        let last_global = self.ranges.len() - 1;
-        let base_idx = self.cursor;
+        let max_chunk_bytes = per_chunk_byte_budget(end - self.cursor);
+        let cancel = AtomicBool::new(false);
+        let stage1 = run_stage1_wave(
+            deflate_slice,
+            &self.ranges[self.cursor..end],
+            is_first,
+            max_chunk_bytes,
+            &cancel,
+        )
+        .map_err(ChunkDecodeError::map_io)?;
 
-        let stage1: Result<Vec<(DecodedWaveChunk, usize)>, ()> = self.ranges[self.cursor..end]
-            .par_iter()
-            .enumerate()
-            .map(|(local_idx, &(start_bit, stop_bit))| {
-                if is_first && local_idx == 0 {
-                    decode_concrete_chunk(deflate_slice, start_bit, stop_bit)
-                        .map(|(b, e)| (DecodedWaveChunk::Concrete(b), e))
-                } else {
-                    decode_speculative_chunk(deflate_slice, start_bit, stop_bit)
-                        .map(|(s, e)| (DecodedWaveChunk::Speculative(s), e))
-                }
-            })
-            .collect();
-
-        let raw_chunks = stage1.map_err(|()| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "RapidGzipReader speculative DEFLATE decode failed",
-            )
-        })?;
-
-        if base_idx + raw_chunks.len() - 1 == last_global {
-            self.deflate_end_byte = Some(raw_chunks[raw_chunks.len() - 1].1);
+        if let Some(end_pos) = stage1.deflate_end_byte {
+            self.deflate_end_byte = Some(end_pos);
+            self.cursor = self.ranges.len();
+        } else {
+            self.cursor += stage1.chunks_consumed;
         }
 
-        let mut initial_wins = Vec::with_capacity(raw_chunks.len());
-        for (chunk, _) in &raw_chunks {
+        let mut wave_bytes = 0usize;
+        let mut initial_wins = Vec::with_capacity(stage1.chunks.len());
+        for chunk in &stage1.chunks {
+            wave_bytes = wave_bytes.saturating_add(chunk.len());
             initial_wins.push(self.window);
             match chunk {
                 DecodedWaveChunk::Concrete(b) => self.window.advance_concrete(b),
                 DecodedWaveChunk::Speculative(s) => self.window.advance_speculative_chunk(s),
             }
         }
+        if wave_bytes > RAPID_MAX_INFLIGHT_BYTES {
+            return Err(ChunkDecodeError::BudgetExceeded.map_io());
+        }
 
-        let resolved: Vec<(Vec<u8>, Crc32Hasher)> = raw_chunks
+        let resolved: Vec<(Vec<u8>, Crc32Hasher)> = stage1
+            .chunks
             .into_par_iter()
             .zip(initial_wins.into_par_iter())
-            .map(|((chunk, _), win)| match chunk {
+            .map(|(chunk, win)| match chunk {
                 DecodedWaveChunk::Concrete(b) => {
                     let mut h = Crc32Hasher::new();
                     h.update(&b);
@@ -2321,7 +2674,11 @@ impl RapidGzipReader {
                 self.ready.push_back(bytes);
             }
         }
-        self.cursor = end;
+        self.wave_size = next_adaptive_wave_size(
+            self.wave_size,
+            wave_bytes,
+            self.threads.clamp(2, RAPID_MAX_WAVE_CHUNKS),
+        );
 
         if self.cursor >= self.ranges.len() {
             self.verify_member_trailer()?;
@@ -2565,7 +2922,10 @@ mod tests {
         enc.write_all(&payload).unwrap();
         let raw_deflate = enc.finish().unwrap();
 
-        let (concrete, _) = decode_concrete_chunk(&raw_deflate, 0, None).unwrap();
+        let cancel = AtomicBool::new(false);
+        let concrete = decode_concrete_chunk(&raw_deflate, 0, None, usize::MAX, &cancel)
+            .unwrap()
+            .payload;
         let mut std_out = Vec::new();
         DeflateDecoder::new(&raw_deflate[..])
             .read_to_end(&mut std_out)
@@ -2595,6 +2955,97 @@ mod tests {
                 win.buf[(sym & 0x7FFF) as usize]
             };
             assert_eq!(resolved[idx], expected);
+        }
+    }
+
+    #[test]
+    fn external_gzip_rapid_handles_large_multi_member_consistently_in_test_and_extract() {
+        let dir = tempfile::tempdir().unwrap();
+        let member1 = make_pseudo_realistic_payload(12 * 1024 * 1024 + 111);
+        let member2 = make_pseudo_realistic_payload(9 * 1024 * 1024 + 222);
+
+        let mut enc1 = GzEncoder::new(Vec::new(), Compression::new(6));
+        enc1.write_all(&member1).unwrap();
+        let mut concat = enc1.finish().unwrap();
+        assert!(concat.len() > 2 * 1024 * 1024);
+
+        let mut enc2 = GzEncoder::new(Vec::new(), Compression::fast());
+        enc2.write_all(&member2).unwrap();
+        let part2 = enc2.finish().unwrap();
+        assert!(part2.len() > 2 * 1024 * 1024);
+        concat.extend_from_slice(&part2);
+
+        let mut expected = Vec::with_capacity(member1.len() + member2.len());
+        expected.extend_from_slice(&member1);
+        expected.extend_from_slice(&member2);
+
+        assert_eq!(
+            try_test_external_gzip_rapid(&concat).unwrap().unwrap(),
+            expected.len() as u64
+        );
+
+        let out_path = dir.path().join("multi_member.bin");
+        assert_eq!(
+            try_extract_external_gzip_rapid(&concat, &out_path, &mut || false)
+                .unwrap()
+                .unwrap(),
+            expected.len() as u64
+        );
+        assert_eq!(std::fs::read(&out_path).unwrap(), expected);
+    }
+
+    #[test]
+    fn external_gzip_rapid_rejects_corrupt_second_member_consistently_in_test_and_extract() {
+        let dir = tempfile::tempdir().unwrap();
+        let member1 = make_pseudo_realistic_payload(12 * 1024 * 1024 + 333);
+        let member2 = make_pseudo_realistic_payload(6 * 1024 * 1024 + 444);
+
+        let mut enc1 = GzEncoder::new(Vec::new(), Compression::new(6));
+        enc1.write_all(&member1).unwrap();
+        let mut concat = enc1.finish().unwrap();
+
+        let mut enc2 = GzEncoder::new(Vec::new(), Compression::fast());
+        enc2.write_all(&member2).unwrap();
+        let mut part2 = enc2.finish().unwrap();
+        let p2_len = part2.len();
+        part2[p2_len - 1] ^= 0xFF;
+        concat.extend_from_slice(&part2);
+
+        assert!(try_test_external_gzip_rapid(&concat).unwrap().is_err());
+
+        let out_path = dir.path().join("corrupt_second_member.bin");
+        assert!(
+            try_extract_external_gzip_rapid(&concat, &out_path, &mut || false)
+                .unwrap()
+                .is_err()
+        );
+        assert!(!out_path.exists());
+    }
+
+    #[test]
+    fn external_gzip_rapid_high_ratio_respects_budget_and_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut payload = make_pseudo_realistic_payload(4 * 1024 * 1024);
+        payload.extend(std::iter::repeat_n(b'R', 44 * 1024 * 1024));
+        payload.extend(make_pseudo_realistic_payload(4 * 1024 * 1024));
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&payload).unwrap();
+        let gz_bytes = enc.finish().unwrap();
+
+        if let Some(res) = try_test_external_gzip_rapid(&gz_bytes) {
+            assert_eq!(res.unwrap(), payload.len() as u64);
+        }
+        let out_path = dir.path().join("high_ratio.bin");
+        if let Some(res) = try_extract_external_gzip_rapid(&gz_bytes, &out_path, &mut || false) {
+            assert_eq!(res.unwrap(), payload.len() as u64);
+            assert_eq!(std::fs::read(&out_path).unwrap(), payload);
+        } else {
+            let mut decoded = Vec::new();
+            MultiGzDecoder::new(io::Cursor::new(&gz_bytes))
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, payload);
         }
     }
 }

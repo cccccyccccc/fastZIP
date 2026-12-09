@@ -1392,6 +1392,20 @@ where
                     )?;
                 }
             }
+            let mut inner = archive.into_inner();
+            let mut drain_buf = [0u8; 64 * 1024];
+            loop {
+                if should_cancel() || cancel_flag.load(Ordering::Relaxed) {
+                    cancel_flag.store(true, Ordering::Relaxed);
+                    bail!("Operation canceled");
+                }
+                let n = inner.read(&mut drain_buf).context(
+                    "Outer archive stream verification failed after TAR end-of-archive marker",
+                )?;
+                if n == 0 {
+                    break;
+                }
+            }
             Ok(())
         })();
 
@@ -7557,6 +7571,41 @@ fn compress_parallel_zip_file_chunk(
     Ok(())
 }
 
+fn read_zip_bytes_chunked(
+    source_path: &Path,
+    expected_len: u64,
+    bytes: &mut Vec<u8>,
+    mut check_cancel: impl FnMut() -> Result<()>,
+    mut on_chunk: impl FnMut(u64),
+) -> Result<u32> {
+    let mut input = native::open_file_sequential(source_path)
+        .with_context(|| format!("Failed to open {}", source_path.display()))?;
+    let capacity =
+        usize::try_from(expected_len).context("ZIP direct input exceeded addressable memory")?;
+    // Reuse already-initialized memory safely without constructing uninitialized `&mut [u8]`.
+    if bytes.len() < capacity {
+        bytes.resize(capacity, 0);
+    } else {
+        bytes.truncate(capacity);
+    }
+
+    let mut crc = Crc32Hasher::new();
+    let mut offset = 0usize;
+    while offset < capacity {
+        check_cancel()?;
+        let read_len = (capacity - offset).min(ZIP_PROGRESS_EMIT_BYTES as usize);
+        let slice = &mut bytes[offset..offset + read_len];
+        input
+            .read_exact(slice)
+            .with_context(|| format!("Failed to read ZIP input {}", source_path.display()))?;
+        crc.update(slice);
+        offset += read_len;
+        on_chunk(read_len as u64);
+    }
+
+    Ok(crc.finalize())
+}
+
 fn read_parallel_zip_file_bytes_into(
     source_path: &Path,
     expected_len: u64,
@@ -7565,39 +7614,23 @@ fn read_parallel_zip_file_bytes_into(
     pending_progress: &mut u64,
     bytes: &mut Vec<u8>,
 ) -> Result<u32> {
-    let mut input = native::open_file_sequential(source_path)
-        .with_context(|| format!("Failed to open {}", source_path.display()))?;
-    let capacity = usize::try_from(expected_len)
-        .context("ZIP direct worker input exceeded addressable memory")?;
-    bytes.clear();
-    if bytes.capacity() < capacity {
-        bytes.reserve(capacity - bytes.len());
-    }
-
-    let mut crc = Crc32Hasher::new();
-    while bytes.len() < capacity {
-        if cancel_requested.load(Ordering::Relaxed) {
-            bail!("Operation canceled");
-        }
-
-        let read_len = (capacity - bytes.len()).min(ZIP_PROGRESS_EMIT_BYTES as usize);
-        let spare = &mut bytes.spare_capacity_mut()[..read_len];
-        let slice =
-            unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr() as *mut u8, read_len) };
-        input.read_exact(slice).with_context(|| {
-            format!("Failed to read ZIP worker input {}", source_path.display())
-        })?;
-        crc.update(slice);
-        unsafe {
-            bytes.set_len(bytes.len() + read_len);
-        }
-        *pending_progress = pending_progress.saturating_add(read_len as u64);
-        if *pending_progress >= ZIP_PROGRESS_EMIT_BYTES {
-            flush_parallel_zip_progress(progress_tx, pending_progress);
-        }
-    }
-
-    Ok(crc.finalize())
+    read_zip_bytes_chunked(
+        source_path,
+        expected_len,
+        bytes,
+        || {
+            if cancel_requested.load(Ordering::Relaxed) {
+                bail!("Operation canceled");
+            }
+            Ok(())
+        },
+        |read_len| {
+            *pending_progress = pending_progress.saturating_add(read_len);
+            if *pending_progress >= ZIP_PROGRESS_EMIT_BYTES {
+                flush_parallel_zip_progress(progress_tx, pending_progress);
+            }
+        },
+    )
 }
 
 fn read_zip_file_bytes_into<F>(
@@ -7610,33 +7643,13 @@ fn read_zip_file_bytes_into<F>(
 where
     F: FnMut(u64),
 {
-    let mut input = native::open_file_sequential(source_path)
-        .with_context(|| format!("Failed to open {}", source_path.display()))?;
-    let capacity =
-        usize::try_from(expected_len).context("ZIP direct input exceeded addressable memory")?;
-    bytes.clear();
-    if bytes.capacity() < capacity {
-        bytes.reserve(capacity - bytes.len());
-    }
-
-    let mut crc = Crc32Hasher::new();
-    while bytes.len() < capacity {
-        ensure_not_canceled(should_cancel)?;
-        let read_len = (capacity - bytes.len()).min(ZIP_PROGRESS_EMIT_BYTES as usize);
-        let spare = &mut bytes.spare_capacity_mut()[..read_len];
-        let slice =
-            unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr() as *mut u8, read_len) };
-        input
-            .read_exact(slice)
-            .with_context(|| format!("Failed to read ZIP input {}", source_path.display()))?;
-        crc.update(slice);
-        unsafe {
-            bytes.set_len(bytes.len() + read_len);
-        }
-        progress(read_len as u64);
-    }
-
-    Ok(crc.finalize())
+    read_zip_bytes_chunked(
+        source_path,
+        expected_len,
+        bytes,
+        || ensure_not_canceled(should_cancel),
+        |read_len| progress(read_len),
+    )
 }
 
 fn flush_parallel_zip_progress(progress_tx: &mpsc::Sender<u64>, pending_progress: &mut u64) {
@@ -9335,19 +9348,13 @@ where
         drop(buffered_output);
 
         if scan_files {
-            let data = fs::read(&write_target).with_context(|| {
-                format!(
-                    "Failed to read staged output for AMSI scan: {}",
-                    write_target.display()
-                )
-            })?;
             let name = destination
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("unknown");
-            amsi_scan_data(
+            amsi_scan_staged_file(
                 name,
-                &data,
+                &write_target,
                 &ExtractOptions {
                     scan_files: true,
                     ..ExtractOptions::default()
@@ -9442,24 +9449,92 @@ fn temporary_output_path(destination: &Path) -> Result<PathBuf> {
 }
 
 fn commit_staged_output_file(staged_output: &Path, destination: &Path) -> Result<()> {
-    if destination.exists() {
-        if destination.is_dir() {
+    platform::replace_file_atomic(staged_output, destination).with_context(|| {
+        format!(
+            "Failed to replace {} with {}",
+            destination.display(),
+            staged_output.display()
+        )
+    })
+}
+
+fn commit_split_volume_set_with<F>(
+    destination: &Path,
+    staged_parts: &[PathBuf],
+    final_parts: &[PathBuf],
+    mut rename_fn: F,
+) -> Result<()>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    if destination.is_dir() {
+        bail!(
+            "Cannot replace directory with archive: {}",
+            destination.display()
+        );
+    }
+    for final_part in final_parts {
+        if final_part.is_dir() {
             bail!(
-                "Cannot replace directory with file: {}",
-                destination.display()
+                "Cannot replace directory with split volume: {}",
+                final_part.display()
             );
         }
-        fs::remove_file(destination)
-            .with_context(|| format!("Failed to replace {}", destination.display()))?;
     }
 
-    fs::rename(staged_output, destination).with_context(|| {
-        format!(
-            "Failed to move {} into {}",
-            staged_output.display(),
-            destination.display()
-        )
-    })?;
+    let mut existing_set: HashSet<PathBuf> = HashSet::new();
+    let mut existing_old: Vec<PathBuf> = Vec::new();
+    let mut push_existing = |path: PathBuf| {
+        if path.is_file() && existing_set.insert(path.clone()) {
+            existing_old.push(path);
+        }
+    };
+
+    push_existing(destination.to_path_buf());
+    for existing_part in collect_existing_split_volume_paths(destination)? {
+        push_existing(existing_part);
+    }
+    for final_part in final_parts {
+        push_existing(final_part.clone());
+    }
+
+    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(existing_old.len());
+    for old_path in existing_old {
+        let backup_path = temporary_output_path(&old_path)?;
+        if let Err(err) = rename_fn(&old_path, &backup_path) {
+            for (orig, backup) in backups.into_iter().rev() {
+                let _ = fs::rename(&backup, &orig);
+            }
+            return Err(err).with_context(|| format!("Failed to back up {}", old_path.display()));
+        }
+        backups.push((old_path, backup_path));
+    }
+
+    let mut published: Vec<(&Path, &Path)> = Vec::with_capacity(staged_parts.len());
+    for (staged_part, final_part) in staged_parts.iter().zip(final_parts.iter()) {
+        if let Err(err) = rename_fn(staged_part, final_part) {
+            for (staged_orig, published_final) in published.into_iter().rev() {
+                if fs::rename(published_final, staged_orig).is_err() {
+                    let _ = fs::remove_file(published_final);
+                }
+            }
+            for (orig, backup) in backups.into_iter().rev() {
+                let _ = fs::rename(&backup, &orig);
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to publish {} into {}",
+                    staged_part.display(),
+                    final_part.display()
+                )
+            });
+        }
+        published.push((staged_part.as_path(), final_part.as_path()));
+    }
+
+    for (_, backup) in backups {
+        let _ = fs::remove_file(&backup);
+    }
     Ok(())
 }
 
@@ -9526,30 +9601,12 @@ fn split_staged_output_file_into_volumes(
             }
         }
 
-        if destination.exists() && destination.is_file() {
-            fs::remove_file(destination)
-                .with_context(|| format!("Failed to replace {}", destination.display()))?;
-        }
-        for existing_part in collect_existing_split_volume_paths(destination)? {
-            if existing_part.is_file() {
-                fs::remove_file(&existing_part)
-                    .with_context(|| format!("Failed to replace {}", existing_part.display()))?;
-            }
-        }
-
-        for (staged_part, final_part) in staged_parts.iter().zip(final_parts.iter()) {
-            if final_part.exists() && final_part.is_file() {
-                fs::remove_file(final_part)
-                    .with_context(|| format!("Failed to replace {}", final_part.display()))?;
-            }
-            fs::rename(staged_part, final_part).with_context(|| {
-                format!(
-                    "Failed to move {} into {}",
-                    staged_part.display(),
-                    final_part.display()
-                )
-            })?;
-        }
+        commit_split_volume_set_with(
+            destination,
+            &staged_parts,
+            &final_parts,
+            platform::replace_file_atomic,
+        )?;
 
         fs::remove_file(staged_output)
             .with_context(|| format!("Failed to remove {}", staged_output.display()))?;
@@ -9799,26 +9856,94 @@ pub(crate) fn amsi_scan_data(file_name: &str, data: &[u8], options: &ExtractOpti
     if !options.scan_files {
         return Ok(());
     }
-    let session = crate::amsi::AmsiSession::new();
-    if let Some(session) = session {
-        match session.scan(file_name, data) {
-            crate::amsi::AmsiResult::Detected => {
-                anyhow::bail!(
-                    "AMSI detected malware in file '{}' — extraction blocked",
-                    file_name
-                );
-            }
-            crate::amsi::AmsiResult::Clean => {}
+    let Some(session) = crate::amsi::AmsiSession::new() else {
+        anyhow::bail!(
+            "AMSI scan unavailable while extracting '{}' — extraction blocked (fail closed)",
+            file_name
+        );
+    };
+    match session.scan(file_name, data) {
+        crate::amsi::AmsiResult::Clean => Ok(()),
+        crate::amsi::AmsiResult::Detected(score) => {
+            anyhow::bail!(
+                "AMSI detected malware in file '{}' (score {score}) — extraction blocked",
+                file_name
+            );
+        }
+        crate::amsi::AmsiResult::BlockedByPolicy(score) => {
+            anyhow::bail!(
+                "AMSI blocked file '{}' by administrator policy (code {score}) — extraction blocked",
+                file_name
+            );
+        }
+        crate::amsi::AmsiResult::TooLarge { len, max } => {
+            anyhow::bail!(
+                "AMSI scan skipped for '{}' because {len} bytes exceeds the {max}-byte single-buffer scan limit",
+                file_name
+            );
+        }
+        crate::amsi::AmsiResult::Unavailable => {
+            anyhow::bail!(
+                "AMSI scanner became unavailable for '{}' — extraction blocked",
+                file_name
+            );
+        }
+        crate::amsi::AmsiResult::ScanFailed(hr) => {
+            anyhow::bail!(
+                "AMSI scan failed for '{}' (HRESULT 0x{:08x}) — extraction blocked",
+                file_name,
+                hr as u32
+            );
         }
     }
-    // If AMSI is unavailable (no session), silently pass — fail open
-    Ok(())
 }
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn amsi_scan_data(
     _file_name: &str,
     _data: &[u8],
+    _options: &ExtractOptions,
+) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn amsi_scan_staged_file(
+    file_name: &str,
+    staged_path: &Path,
+    options: &ExtractOptions,
+) -> Result<()> {
+    if !options.scan_files {
+        return Ok(());
+    }
+    let len = fs::metadata(staged_path)
+        .with_context(|| {
+            format!(
+                "Failed to inspect staged output for AMSI scan: {}",
+                staged_path.display()
+            )
+        })?
+        .len();
+    let max = crate::amsi::AMSI_MAX_SCAN_BYTES as u64;
+    if len > max {
+        anyhow::bail!(
+            "AMSI scan skipped for '{}' because {len} bytes exceeds the {max}-byte single-buffer scan limit",
+            file_name
+        );
+    }
+    let data = fs::read(staged_path).with_context(|| {
+        format!(
+            "Failed to read staged output for AMSI scan: {}",
+            staged_path.display()
+        )
+    })?;
+    amsi_scan_data(file_name, &data, options)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn amsi_scan_staged_file(
+    _file_name: &str,
+    _staged_path: &Path,
     _options: &ExtractOptions,
 ) -> Result<()> {
     Ok(())
@@ -11175,6 +11300,84 @@ mod tests {
             super::test::test_archive(&ultra_zip, None)
                 .unwrap()
                 .is_healthy()
+        );
+    }
+
+    #[test]
+    fn commit_staged_output_file_preserves_existing_on_missing_staged() {
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("target.zip");
+        fs::write(&dest, b"original-archive-bytes").unwrap();
+        let missing_staged = dir.path().join("missing.tmp");
+
+        let err = commit_staged_output_file(&missing_staged, &dest).unwrap_err();
+        assert!(err.to_string().contains("Failed to replace"));
+        assert_eq!(fs::read(&dest).unwrap(), b"original-archive-bytes");
+    }
+
+    #[test]
+    fn commit_staged_output_file_replaces_existing_file() {
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("target.zip");
+        let staged = dir.path().join(".target.zip.fastzip-part");
+        fs::write(&dest, b"old-bytes").unwrap();
+        fs::write(&staged, b"new-bytes").unwrap();
+
+        commit_staged_output_file(&staged, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new-bytes");
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn commit_split_volume_set_rolls_back_all_old_volumes_on_publish_failure() {
+        let dir = tempdir().unwrap();
+        let base = dir.path().join("bundle.zip");
+        let old1 = dir.path().join("bundle.zip.001");
+        let old2 = dir.path().join("bundle.zip.002");
+        let old3 = dir.path().join("bundle.zip.003");
+        fs::write(&base, b"old-base").unwrap();
+        fs::write(&old1, b"old-part-1").unwrap();
+        fs::write(&old2, b"old-part-2").unwrap();
+        fs::write(&old3, b"old-part-3").unwrap();
+
+        let staged1 = temporary_output_path(&old1).unwrap();
+        let staged2 = temporary_output_path(&old2).unwrap();
+        fs::write(&staged1, b"new-part-1").unwrap();
+        fs::write(&staged2, b"new-part-2").unwrap();
+
+        let err = commit_split_volume_set_with(
+            &base,
+            &[staged1.clone(), staged2.clone()],
+            &[old1.clone(), old2.clone()],
+            |src, dst| {
+                if dst == old2 {
+                    return Err(io::Error::other("injected publish failure on volume 2"));
+                }
+                platform::replace_file_atomic(src, dst)
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Failed to publish"));
+
+        assert_eq!(fs::read(&base).unwrap(), b"old-base");
+        assert_eq!(fs::read(&old1).unwrap(), b"old-part-1");
+        assert_eq!(fs::read(&old2).unwrap(), b"old-part-2");
+        assert_eq!(fs::read(&old3).unwrap(), b"old-part-3");
+        assert_eq!(fs::read(&staged1).unwrap(), b"new-part-1");
+        assert_eq!(fs::read(&staged2).unwrap(), b"new-part-2");
+
+        let leftover_backups: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name().to_string_lossy().contains(".fastzip-part-")
+                    && !e.path().eq(&staged1)
+                    && !e.path().eq(&staged2)
+            })
+            .collect();
+        assert!(
+            leftover_backups.is_empty(),
+            "unexpected leftover backups: {leftover_backups:?}"
         );
     }
 }
