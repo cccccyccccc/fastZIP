@@ -373,6 +373,9 @@ def main() -> int:
             med_ms = statistics.median(samples) * 1000.0
             return med_ms, samples[-1]
 
+        def timed_count(warmup_secs: float) -> int:
+            return 1 if warmup_secs >= 5.0 else args.runs
+
         def bench_dir_case(
             scenario: str,
             label: str,
@@ -391,9 +394,9 @@ def main() -> int:
             if comp_cmd:
                 if arc.exists():
                     arc.unlink()
-                run_timed(comp_cmd)
+                w = run_timed(comp_cmd)
                 comp_times = []
-                for _ in range(args.runs):
+                for _ in range(timed_count(w)):
                     if arc.exists():
                         arc.unlink()
                     comp_times.append(run_timed(comp_cmd))
@@ -411,9 +414,9 @@ def main() -> int:
 
             if ext_cmd:
                 clean_dir(out_dir)
-                run_timed(ext_cmd)
+                w = run_timed(ext_cmd)
                 ext_times = []
-                for _ in range(args.runs):
+                for _ in range(timed_count(w)):
                     clean_dir(out_dir)
                     ext_times.append(run_timed(ext_cmd))
                 sub = out_dir / src_dir.name
@@ -428,9 +431,9 @@ def main() -> int:
                 record_row(scenario, f"{label} extract", tool, e_ms, mb / max(e_ms / 1000.0, 1e-6), "—")
 
             if test_cmd:
-                run_timed(test_cmd)
+                w = run_timed(test_cmd)
                 if record_test:
-                    t_times = [run_timed(test_cmd) for _ in range(args.runs)]
+                    t_times = [run_timed(test_cmd) for _ in range(timed_count(w))]
                     t_ms = statistics.median(t_times) * 1000.0
                     record_row(scenario, f"{label} test", tool, t_ms, mb / max(t_ms / 1000.0, 1e-6), "—")
 
@@ -450,9 +453,9 @@ def main() -> int:
             if comp_fn:
                 if arc.exists():
                     arc.unlink()
-                comp_fn()
+                w = comp_fn()
                 ct = []
-                for _ in range(args.runs):
+                for _ in range(timed_count(w)):
                     if arc.exists():
                         arc.unlink()
                     ct.append(comp_fn())
@@ -469,9 +472,9 @@ def main() -> int:
 
             if ext_fn:
                 clean_dir(out_dir)
-                ext_fn()
+                w = ext_fn()
                 et = []
-                for _ in range(args.runs):
+                for _ in range(timed_count(w)):
                     clean_dir(out_dir)
                     et.append(ext_fn())
                 exf = find_single_extracted_file(out_dir) if verify_ext_dir else (out_dir / "out.bin")
@@ -481,8 +484,8 @@ def main() -> int:
                 record_row(scenario, f"{label} extract", tool, ems, mb / max(ems / 1000.0, 1e-6), "—")
 
             if test_fn:
-                test_fn()
-                tt = [test_fn() for _ in range(args.runs)]
+                w = test_fn()
+                tt = [test_fn() for _ in range(timed_count(w))]
                 tms = statistics.median(tt) * 1000.0
                 record_row(scenario, f"{label} test", tool, tms, mb / max(tms / 1000.0, 1e-6), "—")
 
