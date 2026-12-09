@@ -52,6 +52,42 @@ const LZ4_FLG_INDEP_BLOCK_CRC_AND_SIZE: u8 =
 const LZ4_BD_MAX_4MB: u8 = 0x70;
 const LZ4_UNCOMPRESSED_BIT: u32 = 0x8000_0000;
 
+/// Bounded pool of reusable output buffers shared between worker threads and the ordered writer.
+struct FrameBufPool {
+    bufs: Mutex<Vec<Vec<u8>>>,
+    max_cached: usize,
+    default_cap: usize,
+}
+
+impl FrameBufPool {
+    fn new(max_cached: usize, default_cap: usize) -> Self {
+        Self {
+            bufs: Mutex::new(Vec::with_capacity(max_cached)),
+            max_cached,
+            default_cap,
+        }
+    }
+
+    fn pop(&self) -> Vec<u8> {
+        if let Ok(mut guard) = self.bufs.lock()
+            && let Some(mut buf) = guard.pop()
+        {
+            buf.clear();
+            return buf;
+        }
+        Vec::with_capacity(self.default_cap)
+    }
+
+    fn push(&self, mut buf: Vec<u8>) {
+        buf.clear();
+        if let Ok(mut guard) = self.bufs.lock()
+            && guard.len() < self.max_cached
+        {
+            guard.push(buf);
+        }
+    }
+}
+
 struct OrderedPipelineState {
     next_claim: usize,
     next_write: usize,
@@ -1051,7 +1087,7 @@ struct Lz4WriteJob {
 
 struct Lz4WriteResult {
     index: usize,
-    compressed: Vec<u8>,
+    compressed: Option<Vec<u8>>,
     block_size_header: u32,
     block_crc: u32,
     recycled_data: Vec<u8>,
@@ -1083,6 +1119,7 @@ pub(crate) struct ParallelLz4Writer<W: Write> {
     cancel: Arc<AtomicBool>,
     result_rx: mpsc::Receiver<io::Result<Lz4WriteResult>>,
     recycled_buffers: Vec<Vec<u8>>,
+    comp_pool: Arc<FrameBufPool>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -1095,6 +1132,10 @@ impl<W: Write> ParallelLz4Writer<W> {
     pub(crate) fn new_with_level(writer: W, threads: usize, level: u32) -> io::Result<Self> {
         let worker_count = threads.clamp(1, 32);
         let max_inflight = worker_count.saturating_mul(2).max(2);
+        let comp_pool = Arc::new(FrameBufPool::new(
+            max_inflight.saturating_add(2),
+            crate::archive::codecs::lz4_native::compress_bound(LZ4_BLOCK_BYTES),
+        ));
 
         let queue = Arc::new((
             Mutex::new(SharedLz4WriteQueue {
@@ -1111,8 +1152,9 @@ impl<W: Write> ParallelLz4Writer<W> {
             let queue = Arc::clone(&queue);
             let cancel = Arc::clone(&cancel);
             let result_tx = result_tx.clone();
+            let comp_pool = Arc::clone(&comp_pool);
             workers.push(thread::spawn(move || {
-                lz4_write_worker_loop(queue, cancel, result_tx, level);
+                lz4_write_worker_loop(queue, cancel, result_tx, comp_pool, level);
             }));
         }
 
@@ -1132,6 +1174,7 @@ impl<W: Write> ParallelLz4Writer<W> {
             cancel,
             result_rx,
             recycled_buffers: Vec::new(),
+            comp_pool,
             workers,
         };
         writer_obj.write_header()?;
@@ -1206,14 +1249,21 @@ impl<W: Write> ParallelLz4Writer<W> {
 
     fn flush_ordered_outputs(&mut self) -> io::Result<()> {
         while let Some(mut chunk) = self.pending_outputs.remove(&self.next_write_index) {
-            let writer = self.inner_mut()?;
-            writer.write_all(&chunk.block_size_header.to_le_bytes())?;
-            if (chunk.block_size_header & LZ4_UNCOMPRESSED_BIT) != 0 {
-                writer.write_all(&chunk.recycled_data)?;
-            } else {
-                writer.write_all(&chunk.compressed)?;
+            let mut comp_to_recycle = None;
+            {
+                let writer = self.inner_mut()?;
+                writer.write_all(&chunk.block_size_header.to_le_bytes())?;
+                if let Some(comp) = chunk.compressed.take() {
+                    writer.write_all(&comp)?;
+                    comp_to_recycle = Some(comp);
+                } else {
+                    writer.write_all(&chunk.recycled_data)?;
+                }
+                writer.write_all(&chunk.block_crc.to_le_bytes())?;
             }
-            writer.write_all(&chunk.block_crc.to_le_bytes())?;
+            if let Some(comp) = comp_to_recycle {
+                self.comp_pool.push(comp);
+            }
             if self.recycled_buffers.len() < self.worker_count.saturating_mul(2) {
                 chunk.recycled_data.clear();
                 self.recycled_buffers.push(chunk.recycled_data);
@@ -1350,11 +1400,11 @@ fn lz4_write_worker_loop(
     queue: Arc<(Mutex<SharedLz4WriteQueue>, Condvar)>,
     cancel: Arc<AtomicBool>,
     result_tx: mpsc::Sender<io::Result<Lz4WriteResult>>,
+    comp_pool: Arc<FrameBufPool>,
     level: u32,
 ) {
-    let mut scratch = Vec::with_capacity(crate::archive::codecs::lz4_native::compress_bound(
-        LZ4_BLOCK_BYTES,
-    ));
+    let mut compressor = crate::archive::codecs::lz4_native::Lz4BlockCompressor::new();
+    let mut local_scratch: Option<Vec<u8>> = None;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -1384,27 +1434,26 @@ fn lz4_write_worker_loop(
 
         let result = (|| -> io::Result<Lz4WriteResult> {
             let raw_len = job.data.len();
-            let comp_len = crate::archive::codecs::lz4_native::compress_block_into(
-                &job.data,
-                &mut scratch,
-                level,
-            )
-            .map_err(|e| io::Error::other(format!("LZ4 block compression error: {e}")))?;
+            let mut out_buf = local_scratch.take().unwrap_or_else(|| comp_pool.pop());
+            let comp_len = compressor
+                .compress_block_into(&job.data, &mut out_buf, level)
+                .map_err(|e| io::Error::other(format!("LZ4 block compression error: {e}")))?;
 
             if comp_len < raw_len {
-                let block_crc = XxHash32::oneshot(0, &scratch[..comp_len]);
+                let block_crc = XxHash32::oneshot(0, &out_buf[..comp_len]);
                 Ok(Lz4WriteResult {
                     index: job.index,
-                    compressed: scratch[..comp_len].to_vec(),
+                    compressed: Some(out_buf),
                     block_size_header: comp_len as u32,
                     block_crc,
                     recycled_data: job.data,
                 })
             } else {
+                local_scratch = Some(out_buf);
                 let block_crc = XxHash32::oneshot(0, &job.data);
                 Ok(Lz4WriteResult {
                     index: job.index,
-                    compressed: Vec::new(),
+                    compressed: None,
                     block_size_header: LZ4_UNCOMPRESSED_BIT | (raw_len as u32),
                     block_crc,
                     recycled_data: job.data,
@@ -1439,31 +1488,33 @@ pub(crate) fn compress_lz4_mmap_parallel<W: Write>(
     let total_blocks = mmap.len().div_ceil(LZ4_BLOCK_BYTES);
     let max_inflight = worker_count.saturating_mul(2).max(2);
     let max_out = crate::archive::codecs::lz4_native::compress_bound(LZ4_BLOCK_BYTES);
+    let comp_pool = FrameBufPool::new(max_inflight.saturating_add(2), max_out);
 
     run_ordered_mmap_pipeline(
         total_blocks,
         worker_count,
         max_inflight,
         should_cancel,
-        || Ok(Vec::with_capacity(max_out)),
-        |scratch, idx| {
+        || {
+            Ok((
+                crate::archive::codecs::lz4_native::Lz4BlockCompressor::new(),
+                None::<Vec<u8>>,
+            ))
+        },
+        |(compressor, local_scratch), idx| {
             let start = idx * LZ4_BLOCK_BYTES;
             let end = (start + LZ4_BLOCK_BYTES).min(mmap.len());
             let slice = &mmap[start..end];
             let raw_len = slice.len();
-            let comp_len =
-                crate::archive::codecs::lz4_native::compress_block_into(slice, scratch, level)
-                    .map_err(|e| io::Error::other(format!("LZ4 block compression error: {e}")))?;
+            let mut out_buf = local_scratch.take().unwrap_or_else(|| comp_pool.pop());
+            let comp_len = compressor
+                .compress_block_into(slice, &mut out_buf, level)
+                .map_err(|e| io::Error::other(format!("LZ4 block compression error: {e}")))?;
             if comp_len < raw_len {
-                let crc = XxHash32::oneshot(0, &scratch[..comp_len]);
-                Ok((
-                    comp_len as u32,
-                    Some(scratch[..comp_len].to_vec()),
-                    crc,
-                    start,
-                    end,
-                ))
+                let crc = XxHash32::oneshot(0, &out_buf[..comp_len]);
+                Ok((comp_len as u32, Some(out_buf), crc, start, end))
             } else {
+                *local_scratch = Some(out_buf);
                 let crc = XxHash32::oneshot(0, slice);
                 Ok((
                     LZ4_UNCOMPRESSED_BIT | (raw_len as u32),
@@ -1478,6 +1529,7 @@ pub(crate) fn compress_lz4_mmap_parallel<W: Write>(
             writer.write_all(&hdr.to_le_bytes())?;
             if let Some(comp) = comp_opt {
                 writer.write_all(&comp)?;
+                comp_pool.push(comp);
             } else {
                 writer.write_all(&mmap[start..end])?;
             }
@@ -2793,13 +2845,13 @@ const ZSTD_PAR_DECODE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
 pub(crate) fn zstd_parallel_profile(level: i32, requested_threads: usize) -> (usize, usize) {
     if level <= 3 {
-        (4 * 1024 * 1024, requested_threads.clamp(1, 16))
+        (2 * 1024 * 1024, requested_threads.clamp(1, 32))
     } else if level <= 9 {
-        (8 * 1024 * 1024, requested_threads.clamp(1, 16))
+        (4 * 1024 * 1024, requested_threads.clamp(1, 32))
     } else if level <= 15 {
-        (16 * 1024 * 1024, requested_threads.clamp(1, 8))
+        (8 * 1024 * 1024, requested_threads.clamp(1, 16))
     } else {
-        (16 * 1024 * 1024, requested_threads.clamp(1, 4))
+        (16 * 1024 * 1024, requested_threads.clamp(1, 8))
     }
 }
 
@@ -2827,6 +2879,10 @@ pub(crate) fn compress_zstd_mmap_parallel<W: Write>(
     };
     let total_frames = mmap.len().div_ceil(frame_bytes);
     let max_inflight = worker_count.saturating_mul(2).max(2);
+    let comp_pool = FrameBufPool::new(
+        max_inflight.saturating_add(2),
+        zstd_safe::compress_bound(frame_bytes),
+    );
 
     run_ordered_mmap_pipeline(
         total_frames,
@@ -2839,23 +2895,23 @@ pub(crate) fn compress_zstd_mmap_parallel<W: Write>(
             if frame_bytes >= 16 * 1024 * 1024 {
                 let _ = comp.long_distance_matching(true);
             }
-            let scratch = Vec::with_capacity(zstd_safe::compress_bound(frame_bytes));
-            Ok((comp, scratch))
+            Ok(comp)
         },
-        |(comp, scratch), idx| {
+        |comp, idx| {
             let start = idx * frame_bytes;
             let end = (start + frame_bytes).min(mmap.len());
             let slice = &mmap[start..end];
-            scratch.clear();
+            let mut out_buf = comp_pool.pop();
             let needed = zstd_safe::compress_bound(slice.len());
-            if scratch.capacity() < needed {
-                scratch.reserve(needed);
+            if out_buf.capacity() < needed {
+                out_buf.reserve(needed);
             }
-            let written = comp.compress_to_buffer(slice, scratch)?;
-            Ok((scratch[..written].to_vec(), slice.len() as u64))
+            let written = comp.compress_to_buffer(slice, &mut out_buf)?;
+            Ok((out_buf, written, slice.len() as u64))
         },
-        |(compressed, raw_len)| {
-            writer.write_all(&compressed)?;
+        |(compressed, written, raw_len)| {
+            writer.write_all(&compressed[..written])?;
+            comp_pool.push(compressed);
             if raw_len > 0 {
                 progress(raw_len);
             }
@@ -2872,6 +2928,7 @@ struct ZstdWriteJob {
 struct ZstdWriteResult {
     index: usize,
     compressed: Vec<u8>,
+    written: usize,
     recycled_data: Vec<u8>,
 }
 
@@ -2903,6 +2960,7 @@ pub(crate) struct ParallelZstdWriter<W: Write> {
     cancel: Arc<AtomicBool>,
     result_rx: mpsc::Receiver<io::Result<ZstdWriteResult>>,
     recycled_buffers: Vec<Vec<u8>>,
+    comp_pool: Arc<FrameBufPool>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -2910,6 +2968,10 @@ impl<W: Write> ParallelZstdWriter<W> {
     pub(crate) fn new(writer: W, level: i32, threads: usize) -> io::Result<Self> {
         let (frame_bytes, worker_count) = zstd_parallel_profile(level, threads);
         let max_inflight = worker_count.saturating_mul(2).max(2);
+        let comp_pool = Arc::new(FrameBufPool::new(
+            max_inflight.saturating_add(2),
+            zstd_safe::compress_bound(frame_bytes),
+        ));
 
         let queue = Arc::new((
             Mutex::new(SharedZstdWriteQueue {
@@ -2926,8 +2988,9 @@ impl<W: Write> ParallelZstdWriter<W> {
             let queue = Arc::clone(&queue);
             let cancel = Arc::clone(&cancel);
             let result_tx = result_tx.clone();
+            let comp_pool = Arc::clone(&comp_pool);
             workers.push(thread::spawn(move || {
-                zstd_write_worker_loop(level, frame_bytes, queue, cancel, result_tx);
+                zstd_write_worker_loop(level, frame_bytes, queue, cancel, result_tx, comp_pool);
             }));
         }
 
@@ -2948,6 +3011,7 @@ impl<W: Write> ParallelZstdWriter<W> {
             cancel,
             result_rx,
             recycled_buffers: Vec::new(),
+            comp_pool,
             workers,
         })
     }
@@ -3007,7 +3071,8 @@ impl<W: Write> ParallelZstdWriter<W> {
     fn flush_ordered_outputs(&mut self) -> io::Result<()> {
         while let Some(mut chunk) = self.pending_outputs.remove(&self.next_write_index) {
             let writer = self.inner_mut()?;
-            writer.write_all(&chunk.compressed)?;
+            writer.write_all(&chunk.compressed[..chunk.written])?;
+            self.comp_pool.push(chunk.compressed);
             if self.recycled_buffers.len() < self.worker_count.saturating_mul(2) {
                 chunk.recycled_data.clear();
                 self.recycled_buffers.push(chunk.recycled_data);
@@ -3150,6 +3215,7 @@ fn zstd_write_worker_loop(
     queue: Arc<(Mutex<SharedZstdWriteQueue>, Condvar)>,
     cancel: Arc<AtomicBool>,
     result_tx: mpsc::Sender<io::Result<ZstdWriteResult>>,
+    comp_pool: Arc<FrameBufPool>,
 ) {
     let mut compressor = match ZstdBulkCompressor::new(level) {
         Ok(mut comp) => {
@@ -3165,7 +3231,6 @@ fn zstd_write_worker_loop(
             return;
         }
     };
-    let mut scratch = Vec::with_capacity(zstd_safe::compress_bound(frame_bytes));
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -3193,16 +3258,17 @@ fn zstd_write_worker_loop(
             }
         };
 
-        scratch.clear();
+        let mut out_buf = comp_pool.pop();
         let needed = zstd_safe::compress_bound(job.data.len());
-        if scratch.capacity() < needed {
-            scratch.reserve(needed);
+        if out_buf.capacity() < needed {
+            out_buf.reserve(needed);
         }
         let outcome = compressor
-            .compress_to_buffer(&job.data, &mut scratch)
+            .compress_to_buffer(&job.data, &mut out_buf)
             .map(|written| ZstdWriteResult {
                 index: job.index,
-                compressed: scratch[..written].to_vec(),
+                compressed: out_buf,
+                written,
                 recycled_data: job.data,
             });
         let failed = outcome.is_err();

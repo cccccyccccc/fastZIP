@@ -8,8 +8,6 @@ use std::time::Duration;
 use crc32fast::Hasher as Crc32Hasher;
 use flate2::read::MultiGzDecoder;
 use memmap2::Mmap;
-#[cfg(not(unix))]
-use memmap2::MmapMut;
 use rayon::prelude::*;
 
 use crate::archive::platform;
@@ -912,7 +910,81 @@ fn find_parallel_block_points(deflate_data: &[u8], target_chunks: usize) -> Vec<
     points
 }
 
-/// Wildcopy (`u128` 16-byte) + multiplicative broadcast RLE for concrete LZ77 matches.
+const OVERLAP_STEPS: [usize; 16] = [0, 16, 16, 15, 16, 15, 12, 14, 16, 9, 10, 11, 12, 13, 14, 15];
+
+const fn build_overlap_masks() -> [[u8; 16]; 16] {
+    let mut table = [[0u8; 16]; 16];
+    let mut d = 1usize;
+    while d < 16 {
+        let mut i = 0usize;
+        while i < 16 {
+            table[d][i] = ((16 - d) + (i % d)) as u8;
+            i += 1;
+        }
+        d += 1;
+    }
+    table
+}
+
+const OVERLAP_SHUFFLE_MASKS: [[u8; 16]; 16] = build_overlap_masks();
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_ssse3() -> bool {
+    static HAS_SSSE3: OnceLock<bool> = OnceLock::new();
+    *HAS_SSSE3.get_or_init(|| std::arch::is_x86_feature_detected!("ssse3"))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn copy_match_overlap_ssse3(
+    base: *mut u8,
+    cur_len: usize,
+    distance: usize,
+    match_len: usize,
+) {
+    use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_shuffle_epi8, _mm_storeu_si128};
+
+    unsafe {
+        let tail16 = _mm_loadu_si128(base.add(cur_len - 16) as *const __m128i);
+        let mask = _mm_loadu_si128(OVERLAP_SHUFFLE_MASKS.as_ptr().add(distance) as *const __m128i);
+        let pat = _mm_shuffle_epi8(tail16, mask);
+        let step = OVERLAP_STEPS[distance];
+        let mut dst = base.add(cur_len);
+        let end = dst.add(match_len);
+        while dst < end {
+            _mm_storeu_si128(dst as *mut __m128i, pat);
+            dst = dst.add(step);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn copy_match_overlap_neon(
+    base: *mut u8,
+    cur_len: usize,
+    distance: usize,
+    match_len: usize,
+) {
+    use std::arch::aarch64::{vld1q_u8, vqtbl1q_u8, vst1q_u8};
+
+    unsafe {
+        let tail16 = vld1q_u8(base.add(cur_len - 16));
+        let mask = vld1q_u8(OVERLAP_SHUFFLE_MASKS.as_ptr().add(distance) as *const u8);
+        let pat = vqtbl1q_u8(tail16, mask);
+        let step = OVERLAP_STEPS[distance];
+        let mut dst = base.add(cur_len);
+        let end = dst.add(match_len);
+        while dst < end {
+            vst1q_u8(dst, pat);
+            dst = dst.add(step);
+        }
+    }
+}
+
+/// Wildcopy (`u128` 16-byte) + SIMD `pshufb`/`vqtbl1q_u8` overlap expansion + broadcast RLE
+/// for concrete LZ77 matches.
 #[inline(always)]
 fn copy_match_u8_wild(out: &mut Vec<u8>, distance: usize, match_len: usize) {
     let cur_len = out.len();
@@ -930,38 +1002,53 @@ fn copy_match_u8_wild(out: &mut Vec<u8>, distance: usize, match_len: usize) {
                 src = src.add(16);
                 dst = dst.add(16);
             }
-        } else if distance == 1 {
-            let pat = u64::from(*base.add(cur_len - 1)).wrapping_mul(0x0101_0101_0101_0101u64);
-            while dst < end {
-                (dst as *mut u64).write_unaligned(pat);
-                dst = dst.add(8);
-            }
-        } else if distance == 2 {
-            let p2 = (base.add(cur_len - 2) as *const u16).read_unaligned();
-            let pat = u64::from(p2).wrapping_mul(0x0001_0001_0001_0001u64);
-            while dst < end {
-                (dst as *mut u64).write_unaligned(pat);
-                dst = dst.add(8);
-            }
-        } else if distance == 4 {
-            let p4 = (base.add(cur_len - 4) as *const u32).read_unaligned();
-            let pat = (u64::from(p4) << 32) | u64::from(p4);
-            while dst < end {
-                (dst as *mut u64).write_unaligned(pat);
-                dst = dst.add(8);
-            }
-        } else if distance == 8 {
-            let pat = (base.add(cur_len - 8) as *const u64).read_unaligned();
-            while dst < end {
-                (dst as *mut u64).write_unaligned(pat);
-                dst = dst.add(8);
-            }
         } else {
-            let mut src = base.add(cur_len - distance);
-            while dst < end {
-                *dst = *src;
-                src = src.add(1);
-                dst = dst.add(1);
+            #[cfg(target_arch = "x86_64")]
+            if cur_len >= 16 && has_ssse3() {
+                copy_match_overlap_ssse3(base, cur_len, distance, match_len);
+                out.set_len(cur_len + match_len);
+                return;
+            }
+            #[cfg(target_arch = "aarch64")]
+            if cur_len >= 16 {
+                copy_match_overlap_neon(base, cur_len, distance, match_len);
+                out.set_len(cur_len + match_len);
+                return;
+            }
+
+            if distance == 1 {
+                let pat = u64::from(*base.add(cur_len - 1)).wrapping_mul(0x0101_0101_0101_0101u64);
+                while dst < end {
+                    (dst as *mut u64).write_unaligned(pat);
+                    dst = dst.add(8);
+                }
+            } else if distance == 2 {
+                let p2 = (base.add(cur_len - 2) as *const u16).read_unaligned();
+                let pat = u64::from(p2).wrapping_mul(0x0001_0001_0001_0001u64);
+                while dst < end {
+                    (dst as *mut u64).write_unaligned(pat);
+                    dst = dst.add(8);
+                }
+            } else if distance == 4 {
+                let p4 = (base.add(cur_len - 4) as *const u32).read_unaligned();
+                let pat = (u64::from(p4) << 32) | u64::from(p4);
+                while dst < end {
+                    (dst as *mut u64).write_unaligned(pat);
+                    dst = dst.add(8);
+                }
+            } else if distance == 8 {
+                let pat = (base.add(cur_len - 8) as *const u64).read_unaligned();
+                while dst < end {
+                    (dst as *mut u64).write_unaligned(pat);
+                    dst = dst.add(8);
+                }
+            } else {
+                let mut src = base.add(cur_len - distance);
+                while dst < end {
+                    *dst = *src;
+                    src = src.add(1);
+                    dst = dst.add(1);
+                }
             }
         }
         out.set_len(cur_len + match_len);
@@ -1853,135 +1940,454 @@ fn next_adaptive_wave_size(current: usize, observed_wave_bytes: usize, max_chunk
     }
 }
 
-struct RapidWaveDecoder<'a> {
-    deflate_data: &'a [u8],
-    ranges: Vec<(usize, Option<usize>)>,
-    cursor: usize,
-    wave_size: usize,
-    max_wave_size: usize,
-    window: WindowRing,
+struct RapidStreamOutcome {
+    total_bytes: u64,
+    total_crc: u32,
     deflate_end_byte: Option<usize>,
 }
 
-impl<'a> RapidWaveDecoder<'a> {
-    fn new(deflate_data: &'a [u8], threads: usize) -> Option<Self> {
-        let ranges = prepare_deflate_chunks(deflate_data, threads)?;
-        let max_wave_size = threads.clamp(2, RAPID_MAX_WAVE_CHUNKS);
-        Some(Self {
-            deflate_data,
-            ranges,
-            cursor: 0,
-            wave_size: max_wave_size,
-            max_wave_size,
-            window: WindowRing::zeroed(),
-            deflate_end_byte: None,
-        })
-    }
-
-    /// Decodes the next wave under an explicit in-flight byte budget and resolves all speculative
-    /// symbols into concrete `Vec<u8>`s alongside per-chunk CRCs computed in parallel across all cores.
-    fn next_wave(
-        &mut self,
-        should_cancel: &mut impl FnMut() -> bool,
-    ) -> Result<Option<Vec<(Vec<u8>, Crc32Hasher)>>, RapidWaveError> {
-        if self.cursor >= self.ranges.len() {
-            return Ok(None);
-        }
-        if should_cancel() {
-            return Err(RapidWaveError::Io(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Operation canceled",
-            )));
-        }
-
-        let end = (self.cursor + self.wave_size).min(self.ranges.len());
-        let wave_ranges = &self.ranges[self.cursor..end];
-        let is_first_global = self.cursor == 0;
-        let max_chunk_bytes = per_chunk_byte_budget(wave_ranges.len());
-        let cancel = AtomicBool::new(false);
-
-        let stage1 = match run_stage1_wave(
-            self.deflate_data,
-            wave_ranges,
-            is_first_global,
-            max_chunk_bytes,
-            &cancel,
-        ) {
-            Ok(v) => v,
-            Err(ChunkDecodeError::Canceled) => {
-                return Err(RapidWaveError::Io(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Operation canceled",
-                )));
-            }
-            Err(ChunkDecodeError::Corrupt | ChunkDecodeError::BudgetExceeded) => {
-                return Err(RapidWaveError::Fallback);
-            }
-        };
-
-        if should_cancel() {
-            return Err(RapidWaveError::Io(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Operation canceled",
-            )));
-        }
-
-        if let Some(end_pos) = stage1.deflate_end_byte {
-            self.deflate_end_byte = Some(end_pos);
-            self.cursor = self.ranges.len();
-        } else {
-            self.cursor += stage1.chunks_consumed;
-        }
-
-        let mut wave_bytes = 0usize;
-        let mut initial_wins = Vec::with_capacity(stage1.chunks.len());
-        for chunk in &stage1.chunks {
-            wave_bytes = wave_bytes.saturating_add(chunk.len());
-            initial_wins.push(self.window);
-            match chunk {
-                DecodedWaveChunk::Concrete(bytes) => self.window.advance_concrete(bytes),
-                DecodedWaveChunk::Speculative(spec) => self.window.advance_speculative_chunk(spec),
-            }
-        }
-        if wave_bytes > RAPID_MAX_INFLIGHT_BYTES {
-            return Err(RapidWaveError::Fallback);
-        }
-
-        let resolved: Vec<(Vec<u8>, Crc32Hasher)> = stage1
-            .chunks
-            .into_par_iter()
-            .zip(initial_wins.into_par_iter())
-            .map(|(chunk, win)| match chunk {
-                DecodedWaveChunk::Concrete(bytes) => {
-                    let mut h = Crc32Hasher::new();
-                    h.update(&bytes);
-                    (bytes, h)
-                }
-                DecodedWaveChunk::Speculative(spec) => {
-                    let mut bytes = vec![0u8; spec.total_len()];
-                    resolve_speculative_chunk_into(&spec, &win, &mut bytes);
-                    let mut h = Crc32Hasher::new();
-                    h.update(&bytes);
-                    (bytes, h)
-                }
-            })
-            .collect();
-
-        self.wave_size = next_adaptive_wave_size(self.wave_size, wave_bytes, self.max_wave_size);
-        Ok(Some(resolved))
-    }
+enum RapidOutputConsumer<'a> {
+    TestOnly,
+    StreamOrdered(&'a mut dyn FnMut(u64, Vec<u8>, Crc32Hasher) -> Result<(), RapidWaveError>),
+    #[cfg(unix)]
+    ParallelSink(&'a platform::ParallelFileSink),
 }
 
-fn decode_all_crc_total(decoder: &mut RapidWaveDecoder<'_>) -> Result<(u64, u32), RapidWaveError> {
-    let mut total_bytes = 0u64;
-    let mut total_crc = Crc32Hasher::new();
-    while let Some(wave) = decoder.next_wave(&mut || false)? {
-        for (chunk_bytes, chunk_crc) in wave {
-            total_bytes += chunk_bytes.len() as u64;
-            total_crc.combine(&chunk_crc);
+struct Stage2ResolveJob {
+    index: usize,
+    offset: u64,
+    byte_len: usize,
+    chunk: DecodedWaveChunk,
+    win: WindowRing,
+}
+
+struct ContinuousShared {
+    next_claim: usize,
+    stop_claim: usize,
+    next_resolve: usize,
+    inflight_bytes: usize,
+    stage1_ready: std::collections::BTreeMap<
+        usize,
+        Result<ChunkDecodeOutput<DecodedWaveChunk>, ChunkDecodeError>,
+    >,
+    stage2_queue: std::collections::VecDeque<Stage2ResolveJob>,
+    stage1_done: bool,
+    closed: bool,
+}
+
+enum Stage2Done {
+    Ready {
+        index: usize,
+        offset: u64,
+        byte_len: usize,
+        bytes: Vec<u8>,
+        crc: Crc32Hasher,
+        released_in_worker: bool,
+    },
+    #[cfg(unix)]
+    Error(RapidWaveError),
+}
+
+fn run_continuous_rapid_stream(
+    deflate_data: &[u8],
+    threads: usize,
+    max_uncomp: Option<u64>,
+    should_cancel: &mut impl FnMut() -> bool,
+    mut consumer: RapidOutputConsumer<'_>,
+) -> Result<Option<RapidStreamOutcome>, RapidWaveError> {
+    use std::collections::{BTreeMap, VecDeque};
+
+    let Some(ranges) = prepare_deflate_chunks(deflate_data, threads) else {
+        return Ok(None);
+    };
+    let total_chunks = ranges.len();
+    let worker_count = threads.clamp(2, 16);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new((
+        Mutex::new(ContinuousShared {
+            next_claim: 0,
+            stop_claim: total_chunks,
+            next_resolve: 0,
+            inflight_bytes: 0,
+            stage1_ready: BTreeMap::new(),
+            stage2_queue: VecDeque::new(),
+            stage1_done: false,
+            closed: false,
+        }),
+        Condvar::new(),
+    ));
+    let (stage2_tx, stage2_rx) = mpsc::channel::<Stage2Done>();
+
+    #[cfg(unix)]
+    let parallel_sink = match &consumer {
+        RapidOutputConsumer::ParallelSink(sink) => Some(*sink),
+        _ => None,
+    };
+    let keep_bytes_for_coordinator = matches!(consumer, RapidOutputConsumer::StreamOrdered(_));
+
+    let scope_res = std::thread::scope(|scope| -> Result<RapidStreamOutcome, RapidWaveError> {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let shared_ref = Arc::clone(&shared);
+            let cancel_ref = Arc::clone(&cancel);
+            let tx = stage2_tx.clone();
+            let ranges_ref = &ranges;
+            handles.push(scope.spawn(move || {
+                platform::configure_worker_thread();
+                loop {
+                    enum WorkerTask {
+                        Stage2(Stage2ResolveJob),
+                        Stage1(usize, (usize, Option<usize>)),
+                    }
+
+                    let task = {
+                        let (lock, cvar) = &*shared_ref;
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
+                        loop {
+                            if guard.closed
+                                || cancel_ref.load(Ordering::Relaxed)
+                                || (guard.stage1_done && guard.stage2_queue.is_empty())
+                            {
+                                break None;
+                            }
+                            if let Some(job) = guard.stage2_queue.pop_front() {
+                                break Some(WorkerTask::Stage2(job));
+                            }
+                            if guard.next_claim < guard.stop_claim
+                                && (guard.inflight_bytes < RAPID_MAX_INFLIGHT_BYTES
+                                    || guard.next_claim == guard.next_resolve)
+                            {
+                                let idx = guard.next_claim;
+                                guard.next_claim += 1;
+                                break Some(WorkerTask::Stage1(idx, ranges_ref[idx]));
+                            }
+                            guard = match cvar.wait_timeout(guard, Duration::from_millis(8)) {
+                                Ok((g, _)) => g,
+                                Err(_) => return,
+                            };
+                        }
+                    };
+
+                    let Some(task) = task else {
+                        break;
+                    };
+
+                    match task {
+                        WorkerTask::Stage2(job) => {
+                            let mut bytes = match job.chunk {
+                                DecodedWaveChunk::Concrete(b) => b,
+                                DecodedWaveChunk::Speculative(spec) => {
+                                    let mut b = vec![0u8; spec.total_len()];
+                                    resolve_speculative_chunk_into(&spec, &job.win, &mut b);
+                                    b
+                                }
+                            };
+                            let mut crc = Crc32Hasher::new();
+                            crc.update(&bytes);
+
+                            #[cfg(unix)]
+                            if let Some(sink) = parallel_sink {
+                                if !platform::is_all_zero(&bytes)
+                                    && let Err(err) = sink.write_chunk(job.offset, &bytes)
+                                {
+                                    cancel_ref.store(true, Ordering::Relaxed);
+                                    let _ = tx.send(Stage2Done::Error(RapidWaveError::Io(err)));
+                                    let (lock, cvar) = &*shared_ref;
+                                    if let Ok(mut guard) = lock.lock() {
+                                        guard.inflight_bytes =
+                                            guard.inflight_bytes.saturating_sub(job.byte_len);
+                                        guard.closed = true;
+                                        cvar.notify_all();
+                                    }
+                                    return;
+                                }
+                                bytes.clear();
+                            }
+
+                            let mut released_in_worker = false;
+                            if !keep_bytes_for_coordinator {
+                                drop(bytes);
+                                bytes = Vec::new();
+                                let (lock, cvar) = &*shared_ref;
+                                if let Ok(mut guard) = lock.lock() {
+                                    guard.inflight_bytes =
+                                        guard.inflight_bytes.saturating_sub(job.byte_len);
+                                    cvar.notify_all();
+                                }
+                                released_in_worker = true;
+                            }
+
+                            if tx
+                                .send(Stage2Done::Ready {
+                                    index: job.index,
+                                    offset: job.offset,
+                                    byte_len: job.byte_len,
+                                    bytes,
+                                    crc,
+                                    released_in_worker,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        WorkerTask::Stage1(idx, (start_bit, stop_bit)) => {
+                            let res = if idx == 0 {
+                                decode_concrete_chunk(
+                                    deflate_data,
+                                    start_bit,
+                                    stop_bit,
+                                    RAPID_MAX_CHUNK_DECODED_BYTES,
+                                    &cancel_ref,
+                                )
+                                .map(|out| ChunkDecodeOutput {
+                                    payload: DecodedWaveChunk::Concrete(out.payload),
+                                    end_pos: out.end_pos,
+                                    hit_bfinal: out.hit_bfinal,
+                                })
+                            } else {
+                                decode_speculative_chunk(
+                                    deflate_data,
+                                    start_bit,
+                                    stop_bit,
+                                    RAPID_MAX_CHUNK_DECODED_BYTES,
+                                    &cancel_ref,
+                                )
+                                .map(|out| ChunkDecodeOutput {
+                                    payload: DecodedWaveChunk::Speculative(out.payload),
+                                    end_pos: out.end_pos,
+                                    hit_bfinal: out.hit_bfinal,
+                                })
+                            };
+
+                            let (lock, cvar) = &*shared_ref;
+                            if let Ok(mut guard) = lock.lock() {
+                                if idx < guard.stop_claim {
+                                    if let Ok(ref out) = res {
+                                        guard.inflight_bytes =
+                                            guard.inflight_bytes.saturating_add(out.payload.len());
+                                    }
+                                    guard.stage1_ready.insert(idx, res);
+                                }
+                                cvar.notify_all();
+                            }
+                        }
+                    }
+                }
+            }));
         }
-    }
-    Ok((total_bytes, total_crc.finalize()))
+        drop(stage2_tx);
+
+        let coord_res: Result<RapidStreamOutcome, RapidWaveError> = (|| {
+            let mut window = WindowRing::zeroed();
+            let mut next_offset = 0u64;
+            let mut next_emit = 0usize;
+            let mut target_chunks = total_chunks;
+            let mut deflate_end_byte = None;
+            let mut total_crc = Crc32Hasher::new();
+            let mut pending_emit: BTreeMap<usize, (u64, usize, Vec<u8>, Crc32Hasher, bool)> =
+                BTreeMap::new();
+
+            loop {
+                if should_cancel() {
+                    cancel.store(true, Ordering::Relaxed);
+                    return Err(RapidWaveError::Io(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Operation canceled",
+                    )));
+                }
+
+                // 1. Pull ready Stage 1 chunks in ascending order and advance `WindowRing` into
+                //    Stage 2 continuously without waiting for any wave barrier.
+                {
+                    let (lock, cvar) = &*shared;
+                    let mut guard = lock.lock().map_err(|_| {
+                        RapidWaveError::Io(io::Error::other("Rapid DEFLATE pipeline poisoned"))
+                    })?;
+                    while !guard.stage1_done {
+                        let key = guard.next_resolve;
+                        let Some(res) = guard.stage1_ready.remove(&key) else {
+                            break;
+                        };
+                        match res {
+                            Ok(out) => {
+                                let chunk_len = out.payload.len();
+                                let next_end = next_offset.saturating_add(chunk_len as u64);
+                                if max_uncomp.is_some_and(|max| next_end > max) {
+                                    cancel.store(true, Ordering::Relaxed);
+                                    guard.closed = true;
+                                    cvar.notify_all();
+                                    return Err(RapidWaveError::Io(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "ZIP decompressed size exceeds central directory header",
+                                    )));
+                                }
+                                let win = window;
+                                match &out.payload {
+                                    DecodedWaveChunk::Concrete(b) => window.advance_concrete(b),
+                                    DecodedWaveChunk::Speculative(s) => {
+                                        window.advance_speculative_chunk(s)
+                                    }
+                                }
+                                guard.stage2_queue.push_back(Stage2ResolveJob {
+                                    index: key,
+                                    offset: next_offset,
+                                    byte_len: chunk_len,
+                                    chunk: out.payload,
+                                    win,
+                                });
+                                next_offset = next_end;
+                                guard.next_resolve += 1;
+
+                                if out.hit_bfinal {
+                                    deflate_end_byte = Some(out.end_pos);
+                                    guard.stop_claim = guard.next_resolve;
+                                    target_chunks = guard.next_resolve;
+                                    guard.stage1_done = true;
+                                    let stale_keys: Vec<usize> = guard
+                                        .stage1_ready
+                                        .range(guard.stop_claim..)
+                                        .map(|(&k, _)| k)
+                                        .collect();
+                                    for sk in stale_keys {
+                                        if let Some(Ok(stale)) = guard.stage1_ready.remove(&sk) {
+                                            guard.inflight_bytes = guard
+                                                .inflight_bytes
+                                                .saturating_sub(stale.payload.len());
+                                        }
+                                    }
+                                } else if guard.next_resolve >= guard.stop_claim {
+                                    target_chunks = guard.stop_claim;
+                                    guard.stage1_done = true;
+                                }
+                                cvar.notify_all();
+                            }
+                            Err(ChunkDecodeError::Canceled) => {
+                                cancel.store(true, Ordering::Relaxed);
+                                guard.closed = true;
+                                cvar.notify_all();
+                                return Err(RapidWaveError::Io(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "Operation canceled",
+                                )));
+                            }
+                            Err(ChunkDecodeError::Corrupt | ChunkDecodeError::BudgetExceeded) => {
+                                cancel.store(true, Ordering::Relaxed);
+                                guard.closed = true;
+                                cvar.notify_all();
+                                return Err(RapidWaveError::Fallback);
+                            }
+                        }
+                    }
+                }
+
+                // 2. Drain any completed Stage 2 items without blocking Stage 1 coordination.
+                while let Ok(done) = stage2_rx.try_recv() {
+                    match done {
+                        Stage2Done::Ready {
+                            index,
+                            offset,
+                            byte_len,
+                            bytes,
+                            crc,
+                            released_in_worker,
+                        } => {
+                            pending_emit
+                                .insert(index, (offset, byte_len, bytes, crc, released_in_worker));
+                        }
+                        #[cfg(unix)]
+                        Stage2Done::Error(err) => {
+                            cancel.store(true, Ordering::Relaxed);
+                            return Err(err);
+                        }
+                    }
+                }
+
+                let mut released_bytes = 0usize;
+                while let Some((offset, byte_len, bytes, crc, released_in_worker)) =
+                    pending_emit.remove(&next_emit)
+                {
+                    if let RapidOutputConsumer::StreamOrdered(ref mut cb) = consumer {
+                        cb(offset, bytes, crc.clone())?;
+                    }
+                    total_crc.combine(&crc);
+                    if !released_in_worker {
+                        released_bytes = released_bytes.saturating_add(byte_len);
+                    }
+                    next_emit += 1;
+                }
+                if released_bytes > 0 {
+                    let (lock, cvar) = &*shared;
+                    if let Ok(mut guard) = lock.lock() {
+                        guard.inflight_bytes = guard.inflight_bytes.saturating_sub(released_bytes);
+                        cvar.notify_all();
+                    }
+                }
+
+                if next_emit >= target_chunks {
+                    let stage1_done = shared.0.lock().map(|g| g.stage1_done).unwrap_or(true);
+                    if stage1_done {
+                        return Ok(RapidStreamOutcome {
+                            total_bytes: next_offset,
+                            total_crc: total_crc.finalize(),
+                            deflate_end_byte,
+                        });
+                    }
+                }
+
+                match stage2_rx.recv_timeout(Duration::from_millis(4)) {
+                    Ok(Stage2Done::Ready {
+                        index,
+                        offset,
+                        byte_len,
+                        bytes,
+                        crc,
+                        released_in_worker,
+                    }) => {
+                        pending_emit
+                            .insert(index, (offset, byte_len, bytes, crc, released_in_worker));
+                    }
+                    #[cfg(unix)]
+                    Ok(Stage2Done::Error(err)) => {
+                        cancel.store(true, Ordering::Relaxed);
+                        return Err(err);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let stage1_done = shared.0.lock().map(|g| g.stage1_done).unwrap_or(false);
+                        if stage1_done && pending_emit.is_empty() && next_emit >= target_chunks {
+                            return Ok(RapidStreamOutcome {
+                                total_bytes: next_offset,
+                                total_crc: total_crc.finalize(),
+                                deflate_end_byte,
+                            });
+                        }
+                        if !stage1_done {
+                            continue;
+                        }
+                        return Err(RapidWaveError::Fallback);
+                    }
+                }
+            }
+        })();
+
+        if coord_res.is_err() {
+            cancel.store(true, Ordering::Relaxed);
+            let (lock, cvar) = &*shared;
+            if let Ok(mut guard) = lock.lock() {
+                guard.closed = true;
+                cvar.notify_all();
+            }
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+        coord_res
+    });
+
+    scope_res.map(Some)
 }
 
 fn verify_gzip_member_trailer(
@@ -2023,30 +2429,37 @@ fn verify_gzip_member_trailer(
     Ok(member_end)
 }
 
-/// Tests an arbitrary single- or multi-member `.gz` stream via 2-stage speculative parallel Inflate.
+/// Tests an arbitrary single- or multi-member `.gz` stream via continuous byte-budgeted
+/// speculative parallel Inflate.
 pub(crate) fn try_test_external_gzip_rapid(mmap: &[u8]) -> Option<io::Result<u64>> {
     let threads = crate::archive::parallel_stream::parallel_decode_threads();
     let deflate_start = parse_gzip_member_header(mmap, 0)?;
     let deflate_slice = &mmap[deflate_start..mmap.len() - 8];
-    let mut decoder = RapidWaveDecoder::new(deflate_slice, threads)?;
 
-    let (mut total_bytes, actual_crc) = match decode_all_crc_total(&mut decoder) {
-        Ok(res) => res,
-        Err(RapidWaveError::Fallback) => return None,
+    let outcome = match run_continuous_rapid_stream(
+        deflate_slice,
+        threads,
+        None,
+        &mut || false,
+        RapidOutputConsumer::TestOnly,
+    ) {
+        Ok(Some(o)) => o,
+        Ok(None) | Err(RapidWaveError::Fallback) => return None,
         Err(RapidWaveError::Io(err)) => return Some(Err(err)),
     };
 
     let member_end = match verify_gzip_member_trailer(
         mmap,
         deflate_start,
-        decoder.deflate_end_byte,
-        total_bytes,
-        actual_crc,
+        outcome.deflate_end_byte,
+        outcome.total_bytes,
+        outcome.total_crc,
     ) {
         Ok(end) => end,
         Err(err) => return Some(Err(err)),
     };
 
+    let mut total_bytes = outcome.total_bytes;
     if member_end < mmap.len() {
         let mut tail = MultiGzDecoder::new(io::Cursor::new(&mmap[member_end..]));
         let mut buf = vec![0u8; 64 * 1024];
@@ -2062,163 +2475,184 @@ pub(crate) fn try_test_external_gzip_rapid(mmap: &[u8]) -> Option<io::Result<u64
     Some(Ok(total_bytes))
 }
 
-/// Extracts an arbitrary single- or multi-member `.gz` stream to `destination` via 2-stage
-/// speculative parallel Inflate overlapped with a byte-budgeted sequential disk writer thread.
+struct SequentialWriterBudget {
+    queued_bytes: usize,
+    closed: bool,
+}
+
+const RAPID_WRITER_MAX_QUEUED_BYTES: usize = RAPID_MAX_INFLIGHT_BYTES / 2;
+
+struct SequentialBufferedWriter {
+    tx: Option<mpsc::Sender<Vec<u8>>>,
+    budget: Arc<(Mutex<SequentialWriterBudget>, Condvar)>,
+    handle: Option<thread::JoinHandle<io::Result<io::BufWriter<std::fs::File>>>>,
+    label: &'static str,
+}
+
+impl SequentialBufferedWriter {
+    fn open(destination: &Path, prealloc_len: u64, label: &'static str) -> io::Result<Self> {
+        let out_file = platform::create_output_file(destination, prealloc_len)?;
+        let budget = Arc::new((
+            Mutex::new(SequentialWriterBudget {
+                queued_bytes: 0,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let budget_worker = Arc::clone(&budget);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let handle = thread::spawn(move || -> io::Result<io::BufWriter<std::fs::File>> {
+            let mut writer = io::BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+            while let Ok(buf) = rx.recv() {
+                let len = buf.len();
+                let write_res = writer.write_all(&buf);
+                let (lock, cvar) = &*budget_worker;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.queued_bytes = guard.queued_bytes.saturating_sub(len);
+                    cvar.notify_one();
+                }
+                if let Err(err) = write_res {
+                    if let Ok(mut guard) = lock.lock() {
+                        guard.closed = true;
+                        cvar.notify_all();
+                    }
+                    return Err(err);
+                }
+            }
+            Ok(writer)
+        });
+        Ok(Self {
+            tx: Some(tx),
+            budget,
+            handle: Some(handle),
+            label,
+        })
+    }
+
+    fn push(&mut self, bytes: Vec<u8>) -> Result<(), RapidWaveError> {
+        let chunk_len = bytes.len();
+        let (lock, cvar) = &*self.budget;
+        let mut guard = lock.lock().map_err(|_| {
+            RapidWaveError::Io(io::Error::other(format!(
+                "{} writer budget poisoned",
+                self.label
+            )))
+        })?;
+        while guard.queued_bytes > 0
+            && guard.queued_bytes.saturating_add(chunk_len) > RAPID_WRITER_MAX_QUEUED_BYTES
+            && !guard.closed
+        {
+            guard = cvar
+                .wait_timeout(guard, Duration::from_millis(12))
+                .map_err(|_| {
+                    RapidWaveError::Io(io::Error::other(format!(
+                        "{} writer budget wait poisoned",
+                        self.label
+                    )))
+                })?
+                .0;
+        }
+        if guard.closed {
+            return Err(RapidWaveError::Io(io::Error::other(format!(
+                "{} writer thread terminated unexpectedly",
+                self.label
+            ))));
+        }
+        guard.queued_bytes = guard.queued_bytes.saturating_add(chunk_len);
+        drop(guard);
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(RapidWaveError::Io(io::Error::other(format!(
+                "{} writer channel closed",
+                self.label
+            ))));
+        };
+        if tx.send(bytes).is_err() {
+            if let Ok(mut g) = lock.lock() {
+                g.queued_bytes = g.queued_bytes.saturating_sub(chunk_len);
+                cvar.notify_all();
+            }
+            return Err(RapidWaveError::Io(io::Error::other(format!(
+                "{} writer thread terminated unexpectedly",
+                self.label
+            ))));
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<io::BufWriter<std::fs::File>> {
+        self.tx.take();
+        match self.handle.take() {
+            Some(h) => h
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("Sequential writer thread panicked"))),
+            None => Err(io::Error::other("Sequential writer already finished")),
+        }
+    }
+}
+
+impl Drop for SequentialBufferedWriter {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Extracts an arbitrary single- or multi-member `.gz` stream to `destination` via continuous
+/// byte-budgeted speculative parallel Inflate overlapped with a sequential buffered disk writer.
 pub(crate) fn try_extract_external_gzip_rapid(
     mmap: &[u8],
     destination: &Path,
     should_cancel: &mut impl FnMut() -> bool,
 ) -> Option<io::Result<u64>> {
-    struct WriterByteBudget {
-        queued_bytes: usize,
-        closed: bool,
-    }
-
-    const WRITER_MAX_QUEUED_BYTES: usize = RAPID_MAX_INFLIGHT_BYTES / 2;
-
     let threads = crate::archive::parallel_stream::parallel_decode_threads();
     let deflate_start = parse_gzip_member_header(mmap, 0)?;
     let deflate_slice = &mmap[deflate_start..mmap.len() - 8];
-    let mut decoder = RapidWaveDecoder::new(deflate_slice, threads)?;
+    if prepare_deflate_chunks(deflate_slice, threads).is_none() {
+        return None;
+    }
 
-    let first_wave = match decoder.next_wave(should_cancel) {
-        Ok(Some(w)) => w,
-        Ok(None) | Err(RapidWaveError::Fallback) => return None,
-        Err(RapidWaveError::Io(err)) => return Some(Err(err)),
-    };
-
-    let out_file = match platform::create_output_file(destination, 0) {
-        Ok(f) => f,
+    let mut seq_writer = match SequentialBufferedWriter::open(destination, 0, "GZIP") {
+        Ok(w) => w,
         Err(err) => return Some(Err(err)),
     };
 
-    let budget = Arc::new((
-        Mutex::new(WriterByteBudget {
-            queued_bytes: 0,
-            closed: false,
-        }),
-        Condvar::new(),
-    ));
-    let budget_worker = Arc::clone(&budget);
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let writer_handle = thread::spawn(move || -> io::Result<io::BufWriter<std::fs::File>> {
-        let mut writer = io::BufWriter::with_capacity(4 * 1024 * 1024, out_file);
-        while let Ok(buf) = rx.recv() {
-            let len = buf.len();
-            let write_res = writer.write_all(&buf);
-            let (lock, cvar) = &*budget_worker;
-            if let Ok(mut guard) = lock.lock() {
-                guard.queued_bytes = guard.queued_bytes.saturating_sub(len);
-                cvar.notify_one();
-            }
-            if let Err(err) = write_res {
-                if let Ok(mut guard) = lock.lock() {
-                    guard.closed = true;
-                    cvar.notify_all();
-                }
-                return Err(err);
-            }
-        }
-        Ok(writer)
-    });
+    let mut forward = |_offset: u64,
+                       bytes: Vec<u8>,
+                       _crc: Crc32Hasher|
+     -> Result<(), RapidWaveError> { seq_writer.push(bytes) };
 
-    let mut total_bytes = 0u64;
-    let mut total_crc = Crc32Hasher::new();
-    let mut run_res: Result<(), RapidWaveError> = Ok(());
+    let stream_res = run_continuous_rapid_stream(
+        deflate_slice,
+        threads,
+        None,
+        should_cancel,
+        RapidOutputConsumer::StreamOrdered(&mut forward),
+    );
+    drop(forward);
+    let writer_res = seq_writer.finish();
 
-    let mut submit_wave = |wave: Vec<(Vec<u8>, Crc32Hasher)>,
-                           should_cancel: &mut dyn FnMut() -> bool|
-     -> Result<(), RapidWaveError> {
-        for (bytes, chunk_crc) in wave {
-            let chunk_len = bytes.len();
-            let (lock, cvar) = &*budget;
-            let mut guard = lock
-                .lock()
-                .map_err(|_| RapidWaveError::Io(io::Error::other("GZIP writer budget poisoned")))?;
-            while guard.queued_bytes > 0
-                && guard.queued_bytes.saturating_add(chunk_len) > WRITER_MAX_QUEUED_BYTES
-                && !guard.closed
-            {
-                if should_cancel() {
-                    return Err(RapidWaveError::Io(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "Operation canceled",
-                    )));
-                }
-                guard = cvar
-                    .wait_timeout(guard, Duration::from_millis(12))
-                    .map_err(|_| {
-                        RapidWaveError::Io(io::Error::other("GZIP writer budget wait poisoned"))
-                    })?
-                    .0;
-            }
-            if guard.closed {
-                return Err(RapidWaveError::Io(io::Error::other(
-                    "GZIP writer thread terminated unexpectedly",
-                )));
-            }
-            guard.queued_bytes = guard.queued_bytes.saturating_add(chunk_len);
-            drop(guard);
-
-            total_bytes += chunk_len as u64;
-            total_crc.combine(&chunk_crc);
-            if tx.send(bytes).is_err() {
-                if let Ok(mut g) = lock.lock() {
-                    g.queued_bytes = g.queued_bytes.saturating_sub(chunk_len);
-                    cvar.notify_all();
-                }
-                return Err(RapidWaveError::Io(io::Error::other(
-                    "GZIP writer thread terminated unexpectedly",
-                )));
-            }
-        }
-        Ok(())
-    };
-
-    if let Err(err) = submit_wave(first_wave, should_cancel) {
-        run_res = Err(err);
-    }
-    while run_res.is_ok() {
-        match decoder.next_wave(should_cancel) {
-            Ok(Some(wave)) => {
-                if let Err(err) = submit_wave(wave, should_cancel) {
-                    run_res = Err(err);
-                    break;
-                }
-            }
-            Ok(None) => break,
-            Err(err) => {
-                run_res = Err(err);
-                break;
-            }
-        }
-    }
-
-    drop(tx);
-    let writer_res = writer_handle
-        .join()
-        .unwrap_or_else(|_| Err(io::Error::other("GZIP writer thread panicked")));
-
-    match (run_res, writer_res) {
-        (Err(RapidWaveError::Fallback), _) => {
+    match (stream_res, writer_res) {
+        (Ok(None) | Err(RapidWaveError::Fallback), _) => {
             let _ = std::fs::remove_file(destination);
-            return None;
+            None
         }
         (Err(RapidWaveError::Io(err)), _) => {
             let _ = std::fs::remove_file(destination);
-            return Some(Err(err));
+            Some(Err(err))
         }
-        (Ok(()), Err(err)) => {
+        (Ok(Some(_)), Err(err)) => {
             let _ = std::fs::remove_file(destination);
-            return Some(Err(err));
+            Some(Err(err))
         }
-        (Ok(()), Ok(mut writer)) => {
+        (Ok(Some(outcome)), Ok(mut writer)) => {
             let member_end = match verify_gzip_member_trailer(
                 mmap,
                 deflate_start,
-                decoder.deflate_end_byte,
-                total_bytes,
-                total_crc.finalize(),
+                outcome.deflate_end_byte,
+                outcome.total_bytes,
+                outcome.total_crc,
             ) {
                 Ok(end) => end,
                 Err(err) => {
@@ -2228,6 +2662,7 @@ pub(crate) fn try_extract_external_gzip_rapid(
                 }
             };
 
+            let mut total_bytes = outcome.total_bytes;
             if member_end < mmap.len() {
                 let mut tail = MultiGzDecoder::new(io::Cursor::new(&mmap[member_end..]));
                 let mut buf = vec![0u8; 64 * 1024];
@@ -2269,28 +2704,35 @@ pub(crate) fn try_extract_external_gzip_rapid(
     }
 }
 
-/// Tests an external (non-indexed) raw ZIP DEFLATE stream via 2-stage speculative parallel Inflate.
+/// Tests an external (non-indexed) raw ZIP DEFLATE stream via continuous byte-budgeted
+/// speculative parallel Inflate.
 pub(crate) fn try_test_zip_deflate_rapid(
     deflate_slice: &[u8],
     expected_uncomp: u64,
     expected_crc: u32,
 ) -> Option<io::Result<()>> {
     let threads = crate::archive::parallel_stream::parallel_decode_threads();
-    let mut decoder = RapidWaveDecoder::new(deflate_slice, threads)?;
-    let (total_bytes, actual_crc) = match decode_all_crc_total(&mut decoder) {
-        Ok(res) => res,
-        Err(RapidWaveError::Fallback) => return None,
+    let outcome = match run_continuous_rapid_stream(
+        deflate_slice,
+        threads,
+        Some(expected_uncomp),
+        &mut || false,
+        RapidOutputConsumer::TestOnly,
+    ) {
+        Ok(Some(o)) => o,
+        Ok(None) | Err(RapidWaveError::Fallback) => return None,
         Err(RapidWaveError::Io(err)) => return Some(Err(err)),
     };
-    if total_bytes != expected_uncomp {
+    if outcome.total_bytes != expected_uncomp {
         return Some(Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "ZIP decompressed size mismatch (expected {expected_uncomp}, got {total_bytes})"
+                "ZIP decompressed size mismatch (expected {expected_uncomp}, got {})",
+                outcome.total_bytes
             ),
         )));
     }
-    if actual_crc != expected_crc {
+    if outcome.total_crc != expected_crc {
         return Some(Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "ZIP CRC32 mismatch",
@@ -2299,9 +2741,10 @@ pub(crate) fn try_test_zip_deflate_rapid(
     Some(Ok(()))
 }
 
-/// Extracts an external (non-indexed) raw ZIP DEFLATE stream to `destination` via 2-stage
-/// speculative parallel Inflate with `#[cfg(not(unix))] MmapMut` / `#[cfg(unix)] ParallelFileSink`
-/// and sparse zero-page elision.
+/// Extracts an external (non-indexed) raw ZIP DEFLATE stream to `destination` via continuous
+/// byte-budgeted speculative parallel Inflate with `#[cfg(not(unix))]` sequential buffered disk
+/// writing (`SequentialBufferedWriter`) or `#[cfg(unix)] ParallelFileSink` with sparse zero-page
+/// elision.
 pub(crate) fn try_extract_zip_deflate_rapid(
     deflate_slice: &[u8],
     expected_uncomp: u64,
@@ -2313,226 +2756,79 @@ pub(crate) fn try_extract_zip_deflate_rapid(
         return None;
     }
     let threads = crate::archive::parallel_stream::parallel_decode_threads();
-    let ranges = prepare_deflate_chunks(deflate_slice, threads)?;
-    let max_wave_size = threads.clamp(2, RAPID_MAX_WAVE_CHUNKS);
-    let mut wave_size = max_wave_size;
-
-    #[cfg(not(unix))]
-    let mut out_mmap = {
-        let normalized = platform::normalize_fs_path(destination);
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(normalized.as_ref())
-        {
-            Ok(f) => f,
-            Err(err) => return Some(Err(err)),
-        };
-        if let Err(err) = file.set_len(expected_uncomp) {
-            let _ = std::fs::remove_file(destination);
-            return Some(Err(err));
-        }
-        match unsafe { MmapMut::map_mut(&file) } {
-            Ok(m) => m,
-            Err(err) => {
-                let _ = std::fs::remove_file(destination);
-                return Some(Err(err));
-            }
-        }
-    };
-
-    #[cfg(unix)]
-    let out_sink = match platform::ParallelFileSink::open(destination, expected_uncomp) {
-        Ok(s) => s,
-        Err(err) => return Some(Err(err)),
-    };
-
-    let mut cursor = 0usize;
-    let mut window = WindowRing::zeroed();
-    let mut written_offset = 0u64;
-    let mut total_crc = Crc32Hasher::new();
-
-    while cursor < ranges.len() {
-        if should_cancel() {
-            #[cfg(not(unix))]
-            drop(out_mmap);
-            #[cfg(unix)]
-            drop(out_sink);
-            let _ = std::fs::remove_file(destination);
-            return Some(Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Operation canceled",
-            )));
-        }
-
-        let end = (cursor + wave_size).min(ranges.len());
-        let is_first = cursor == 0;
-        let max_chunk_bytes = per_chunk_byte_budget(end - cursor);
-        let cancel = AtomicBool::new(false);
-        let stage1 = match run_stage1_wave(
-            deflate_slice,
-            &ranges[cursor..end],
-            is_first,
-            max_chunk_bytes,
-            &cancel,
-        ) {
-            Ok(v) => v,
-            Err(ChunkDecodeError::Canceled) => {
-                #[cfg(not(unix))]
-                drop(out_mmap);
-                #[cfg(unix)]
-                drop(out_sink);
-                let _ = std::fs::remove_file(destination);
-                return Some(Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Operation canceled",
-                )));
-            }
-            Err(ChunkDecodeError::Corrupt | ChunkDecodeError::BudgetExceeded) => {
-                #[cfg(not(unix))]
-                drop(out_mmap);
-                #[cfg(unix)]
-                drop(out_sink);
-                let _ = std::fs::remove_file(destination);
-                return None;
-            }
-        };
-
-        let next_cursor = if stage1.deflate_end_byte.is_some() {
-            ranges.len()
-        } else {
-            cursor + stage1.chunks_consumed
-        };
-        let raw_chunks = stage1.chunks;
-
-        let mut wave_bytes = 0usize;
-        let mut placements = Vec::with_capacity(raw_chunks.len());
-        for chunk in &raw_chunks {
-            let chunk_len = chunk.len();
-            wave_bytes = wave_bytes.saturating_add(chunk_len);
-            let next_offset = written_offset.saturating_add(chunk_len as u64);
-            if next_offset > expected_uncomp {
-                #[cfg(not(unix))]
-                drop(out_mmap);
-                #[cfg(unix)]
-                drop(out_sink);
-                let _ = std::fs::remove_file(destination);
-                return Some(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "ZIP decompressed size exceeds central directory header",
-                )));
-            }
-            placements.push((written_offset, chunk_len, window));
-            written_offset = next_offset;
-            match chunk {
-                DecodedWaveChunk::Concrete(b) => window.advance_concrete(b),
-                DecodedWaveChunk::Speculative(s) => window.advance_speculative_chunk(s),
-            }
-        }
-        if wave_bytes > RAPID_MAX_INFLIGHT_BYTES {
-            #[cfg(not(unix))]
-            drop(out_mmap);
-            #[cfg(unix)]
-            drop(out_sink);
-            let _ = std::fs::remove_file(destination);
-            return None;
-        }
-        wave_size = next_adaptive_wave_size(wave_size, wave_bytes, max_wave_size);
-
-        #[cfg(not(unix))]
-        let write_wave_res: io::Result<Vec<Crc32Hasher>> = {
-            let base_offset = placements[0].0 as usize;
-            let wave_bytes = (written_offset - placements[0].0) as usize;
-            let mut rest = &mut out_mmap[base_offset..base_offset + wave_bytes];
-            let mut slice_refs = Vec::with_capacity(placements.len());
-            for &(_, len, _) in &placements {
-                let (head, tail) = rest.split_at_mut(len);
-                slice_refs.push(head);
-                rest = tail;
-            }
-
-            let crcs: Vec<Crc32Hasher> = raw_chunks
-                .into_par_iter()
-                .zip(placements.into_par_iter())
-                .zip(slice_refs.into_par_iter())
-                .map(|((chunk, (_, _, win)), out_slice)| {
-                    let mut h = Crc32Hasher::new();
-                    match chunk {
-                        DecodedWaveChunk::Concrete(bytes) => {
-                            h.update(&bytes);
-                            if !platform::is_all_zero(&bytes) {
-                                out_slice.copy_from_slice(&bytes);
-                            }
-                        }
-                        DecodedWaveChunk::Speculative(spec) => {
-                            resolve_speculative_chunk_into(&spec, &win, out_slice);
-                            h.update(out_slice);
-                        }
-                    }
-                    h
-                })
-                .collect();
-            Ok(crcs)
-        };
-
-        #[cfg(unix)]
-        let write_wave_res: io::Result<Vec<Crc32Hasher>> = raw_chunks
-            .into_par_iter()
-            .zip(placements.into_par_iter())
-            .map(|(chunk, (offset, len, win))| -> io::Result<Crc32Hasher> {
-                let bytes = match chunk {
-                    DecodedWaveChunk::Concrete(b) => b,
-                    DecodedWaveChunk::Speculative(spec) => {
-                        let mut b = vec![0u8; len];
-                        resolve_speculative_chunk_into(&spec, &win, &mut b);
-                        b
-                    }
-                };
-                if !platform::is_all_zero(&bytes) {
-                    out_sink.write_chunk(offset, &bytes)?;
-                }
-                let mut h = Crc32Hasher::new();
-                h.update(&bytes);
-                Ok(h)
-            })
-            .collect();
-
-        match write_wave_res {
-            Ok(crcs) => {
-                for crc in crcs {
-                    total_crc.combine(&crc);
-                }
-            }
-            Err(err) => {
-                #[cfg(not(unix))]
-                drop(out_mmap);
-                #[cfg(unix)]
-                drop(out_sink);
-                let _ = std::fs::remove_file(destination);
-                return Some(Err(err));
-            }
-        }
-
-        cursor = next_cursor;
+    if prepare_deflate_chunks(deflate_slice, threads).is_none() {
+        return None;
     }
 
     #[cfg(not(unix))]
-    drop(out_mmap);
-    #[cfg(unix)]
-    drop(out_sink);
+    let outcome_res = {
+        let mut seq_writer =
+            match SequentialBufferedWriter::open(destination, expected_uncomp, "ZIP") {
+                Ok(w) => w,
+                Err(err) => return Some(Err(err)),
+            };
+        let mut forward = |_offset: u64,
+                           bytes: Vec<u8>,
+                           _crc: Crc32Hasher|
+         -> Result<(), RapidWaveError> { seq_writer.push(bytes) };
+        let stream_res = run_continuous_rapid_stream(
+            deflate_slice,
+            threads,
+            Some(expected_uncomp),
+            should_cancel,
+            RapidOutputConsumer::StreamOrdered(&mut forward),
+        );
+        drop(forward);
+        match (stream_res, seq_writer.finish()) {
+            (Err(err), _) => Err(err),
+            (Ok(_), Err(err)) => Err(RapidWaveError::Io(err)),
+            (Ok(opt), Ok(mut writer)) => match writer.flush() {
+                Ok(()) => Ok(opt),
+                Err(err) => Err(RapidWaveError::Io(err)),
+            },
+        }
+    };
 
-    if written_offset != expected_uncomp {
+    #[cfg(unix)]
+    let outcome_res = {
+        let out_sink = match platform::ParallelFileSink::open(destination, expected_uncomp) {
+            Ok(s) => s,
+            Err(err) => return Some(Err(err)),
+        };
+        let res = run_continuous_rapid_stream(
+            deflate_slice,
+            threads,
+            Some(expected_uncomp),
+            should_cancel,
+            RapidOutputConsumer::ParallelSink(&out_sink),
+        );
+        drop(out_sink);
+        res
+    };
+
+    let outcome = match outcome_res {
+        Ok(Some(o)) => o,
+        Ok(None) | Err(RapidWaveError::Fallback) => {
+            let _ = std::fs::remove_file(destination);
+            return None;
+        }
+        Err(RapidWaveError::Io(err)) => {
+            let _ = std::fs::remove_file(destination);
+            return Some(Err(err));
+        }
+    };
+
+    if outcome.total_bytes != expected_uncomp {
         let _ = std::fs::remove_file(destination);
         return Some(Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "ZIP decompressed size mismatch (expected {expected_uncomp}, got {written_offset})"
+                "ZIP decompressed size mismatch (expected {expected_uncomp}, got {})",
+                outcome.total_bytes
             ),
         )));
     }
-    if total_crc.finalize() != expected_crc {
+    if outcome.total_crc != expected_crc {
         let _ = std::fs::remove_file(destination);
         return Some(Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3047,5 +3343,63 @@ mod tests {
                 .unwrap();
             assert_eq!(decoded, payload);
         }
+    }
+
+    #[test]
+    fn copy_match_u8_wild_matches_scalar_for_all_short_distances() {
+        for cur_len_mode in [0usize, 32usize] {
+            for distance in 1..=32usize {
+                let prefix_len = if cur_len_mode == 0 {
+                    distance
+                } else {
+                    cur_len_mode.max(distance)
+                };
+                for match_len in [1usize, 2, 3, 7, 15, 16, 17, 63, 128, 258] {
+                    let seed: Vec<u8> = (0..prefix_len)
+                        .map(|i| ((i.wrapping_mul(37)) ^ 0xA5) as u8)
+                        .collect();
+                    let mut expected = seed.clone();
+                    for _ in 0..match_len {
+                        let b = expected[expected.len() - distance];
+                        expected.push(b);
+                    }
+
+                    let mut actual = seed;
+                    copy_match_u8_wild(&mut actual, distance, match_len);
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for prefix_len={prefix_len} distance={distance} match_len={match_len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn continuous_rapid_pipeline_bounds_inflight_and_matches_flate2() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = make_pseudo_realistic_payload(24 * 1024 * 1024 + 987);
+        let expected_crc = crc32fast::hash(&payload);
+
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(6));
+        enc.write_all(&payload).unwrap();
+        let raw_deflate = enc.finish().unwrap();
+        assert!(raw_deflate.len() > 2 * 1024 * 1024);
+
+        try_test_zip_deflate_rapid(&raw_deflate, payload.len() as u64, expected_crc)
+            .unwrap()
+            .unwrap();
+
+        let out_path = dir.path().join("continuous_zip.bin");
+        try_extract_zip_deflate_rapid(
+            &raw_deflate,
+            payload.len() as u64,
+            expected_crc,
+            &out_path,
+            &mut || false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(std::fs::read(&out_path).unwrap(), payload);
     }
 }
