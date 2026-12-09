@@ -672,8 +672,8 @@ mod tests {
     use std::io::Write;
     use std::path::{Path, PathBuf};
 
-    use bzip2::Compression as BzCompression;
-    use bzip2::write::BzEncoder;
+    use bzip2_turbo::Compression as BzCompression;
+    use bzip2_turbo::write::BzEncoder;
     use flate2::Compression as GzCompression;
     use flate2::write::GzEncoder;
     use tar::Builder;

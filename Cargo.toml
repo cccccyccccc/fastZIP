@@ -8,7 +8,7 @@ license = "GPL-3.0"
 [dependencies]
 anyhow = "1.0"
 blake3 = { version = "1.8", features = ["rayon"] }
-bzip2 = "0.6"
+bzip2-turbo = "0.2.2"
 chardetng = "0.1"
 clap = { version = "4.5", features = ["derive"] }
 crc32fast = "1.5"
@@ -101,6 +101,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.lz4-sys]
+opt-level = 3
+
+[profile.dev.package.bzip2-turbo]
 opt-level = 3
 
 [profile.dev.package.zopfli]

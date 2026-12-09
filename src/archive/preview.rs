@@ -2,7 +2,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use bzip2::read::MultiBzDecoder;
+use bzip2_turbo::read::MultiBzDecoder;
 use flate2::read::MultiGzDecoder;
 use lz4_flex::frame::FrameDecoder as Lz4FrameDecoder;
 use lzma_turbo::XzReader;

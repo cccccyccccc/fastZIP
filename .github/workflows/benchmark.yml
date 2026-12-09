@@ -4,14 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       runs:
-        description: "Timed runs per fast case (1 warmup + N runs)"
+        description: "Timed runs per case after warmup (default: 2)"
         required: false
-        default: "3"
+        default: "2"
 
 jobs:
   benchmark:
     name: Benchmark (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -40,245 +41,76 @@ jobs:
       - name: Build release CLI
         run: cargo build --release --no-default-features --bin fastzip-cli
 
-      - name: Run cross-platform benchmark suite
+      - name: Install latest 7-Zip 26.06, zstd, lz4 & pigz
         shell: bash
-        env:
-          BENCH_RUNS: ${{ github.event.inputs.runs || '3' }}
         run: |
-          python -u - <<'PY'
-          import hashlib, os, platform, shutil, statistics, subprocess, tempfile, time
-          from pathlib import Path
+          TOOLS_DIR="$RUNNER_TEMP/bench-tools"
+          DL_DIR="$RUNNER_TEMP/bench-dl"
+          mkdir -p "$TOOLS_DIR" "$DL_DIR"
 
-          exe_name = "fastzip-cli.exe" if platform.system() == "Windows" else "fastzip-cli"
-          FZ = Path("target/release") / exe_name
-          if not FZ.exists():
-              raise FileNotFoundError(f"Missing CLI binary: {FZ}")
-          FZ = FZ.resolve()
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq zstd lz4 pigz xz-utils curl
+            curl -fsSL -o "$DL_DIR/7z.tar.xz" "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz"
+            tar -xJf "$DL_DIR/7z.tar.xz" -C "$DL_DIR"
+            cp "$DL_DIR/7zz" "$TOOLS_DIR/7zz"
+            chmod +x "$TOOLS_DIR/7zz"
+            "$TOOLS_DIR/7zz" i | head -n 3
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            brew install zstd lz4 pigz || true
+            curl -fsSL -o "$DL_DIR/7z.tar.xz" "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac.tar.xz"
+            tar -xf "$DL_DIR/7z.tar.xz" -C "$DL_DIR"
+            cp "$DL_DIR/7zz" "$TOOLS_DIR/7zz"
+            chmod +x "$TOOLS_DIR/7zz"
+            "$TOOLS_DIR/7zz" i | head -n 3
+          else
+            FZ_WIN="target/release/fastzip-cli.exe"
+            curl -fsSL -o "$DL_DIR/7z2606-extra.7z" "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-extra.7z"
+            "$FZ_WIN" extract --overwrite overwrite -o "$DL_DIR/7z_ext" "$DL_DIR/7z2606-extra.7z"
+            cp "$DL_DIR/7z_ext/x64/7za.exe" "$TOOLS_DIR/7za.exe"
 
-          Z7 = shutil.which("7zz") or shutil.which("7z")
-          if not Z7 and platform.system() == "Windows":
-              win_7z = Path(r"C:\Program Files\7-Zip\7z.exe")
-              if win_7z.exists():
-                  Z7 = str(win_7z)
+            curl -fsSL -o "$DL_DIR/zstd-win64.zip" "https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-v1.6.0-win64.zip"
+            "$FZ_WIN" extract --overwrite overwrite -o "$DL_DIR/zstd_ext" "$DL_DIR/zstd-win64.zip"
+            ZSTD_EXE="$(find "$DL_DIR/zstd_ext" -name 'zstd.exe' | head -n 1)"
+            cp "$ZSTD_EXE" "$TOOLS_DIR/zstd.exe"
 
-          THREADS = str(os.cpu_count() or 4)
-          FAST_RUNS = max(1, int(os.environ.get("BENCH_RUNS", "3")))
-          ROOT = Path(tempfile.mkdtemp(prefix="fastzip-ci-bench-"))
-          RESULTS = []
+            curl -fsSL -o "$DL_DIR/lz4-win64.zip" "https://github.com/lz4/lz4/releases/download/v1.11.1/lz4_win64_v1_11_1.zip"
+            "$FZ_WIN" extract --overwrite overwrite -o "$DL_DIR/lz4_ext" "$DL_DIR/lz4-win64.zip"
+            LZ4_EXE="$(find "$DL_DIR/lz4_ext" -name 'lz4.exe' | head -n 1)"
+            cp "$LZ4_EXE" "$TOOLS_DIR/lz4.exe"
 
-          def run_cmd(cmd):
-              t0 = time.perf_counter()
-              r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-              dt = time.perf_counter() - t0
-              if r.returncode != 0:
-                  raise RuntimeError(
-                      f"CMD failed ({r.returncode}): {cmd}\n"
-                      f"OUT: {r.stdout.decode(errors='replace')[-300:]}\n"
-                      f"ERR: {r.stderr.decode(errors='replace')[-300:]}"
-                  )
-              return dt
+            "$TOOLS_DIR/7za.exe" i | head -n 3
+            "$TOOLS_DIR/zstd.exe" --version
+            "$TOOLS_DIR/lz4.exe" --version
+          fi
 
-          def measure(scenario, case, tool, fn, input_bytes, out_path=None, prep=None, verify=None):
-              if prep:
-                  prep()
-              w = fn()
-              if verify:
-                  verify()
-              runs = FAST_RUNS if w < 1.5 else 2
-              times = []
-              for _ in range(runs):
-                  if prep:
-                      prep()
-                  times.append(fn())
-                  if verify:
-                      verify()
-              med = statistics.median(times)
-              out_bytes = out_path.stat().st_size if (out_path and out_path.exists()) else None
-              mb = input_bytes / (1024 * 1024)
-              mbps = mb / max(med, 1e-6)
-              out_mb = round(out_bytes / (1024 * 1024), 2) if out_bytes is not None else None
-              ratio = round(out_bytes / input_bytes * 100.0, 2) if (out_bytes is not None and input_bytes > 0) else None
-              rec = {
-                  "scenario": scenario,
-                  "case": case,
-                  "tool": tool,
-                  "med_ms": round(med * 1000, 1),
-                  "mbps": round(mbps, 1),
-                  "out_mb": out_mb,
-                  "ratio": ratio,
-              }
-              RESULTS.append(rec)
-              out_col = f"out={out_mb:6.2f}MB ({ratio:5.2f}%)" if out_mb is not None else ""
-              print(f"[{scenario}] {case:<24} {tool:<10} {rec['med_ms']:8.1f} ms  {rec['mbps']:7.1f} MB/s  {out_col}", flush=True)
-              return rec
+      - name: Run official Silesia, enwik8 & 2K Small Files benchmark suite
+        shell: bash
+        run: |
+          EXE="fastzip-cli"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            EXE="fastzip-cli.exe"
+          fi
+          REPORT="bench-${{ matrix.os }}.md"
+          python -u tools/benchmark-frontier.py \
+            --cli "target/release/$EXE" \
+            --download-official \
+            --tools-dir "$RUNNER_TEMP/bench-tools" \
+            --cache-dir "$RUNNER_TEMP/bench-corpora" \
+            --suites silesia,enwik8,small2000 \
+            --runs "${{ github.event.inputs.runs || '2' }}" \
+            --markdown-out "$REPORT"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$REPORT" ]; then
+            {
+              echo "### Cross-Platform Frontier Benchmark (${{ matrix.os }})"
+              echo ""
+              cat "$REPORT"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
-          def prng_bytes(seed_int, n):
-              out = bytearray()
-              h = hashlib.sha256(seed_int.to_bytes(8, "little")).digest()
-              while len(out) < n:
-                  h = hashlib.sha256(h).digest()
-                  out.extend(h)
-              return bytes(out[:n])
-
-          def build_corpora():
-              noise_pool = prng_bytes(42, 65536)
-
-              mixed = ROOT / "corpus_mixed"
-              mixed.mkdir(parents=True)
-              tpls = [
-                  b"pub fn decode_parallel_frame(idx: usize, block: &[u8], out: &mut Vec<u8>) -> usize {\n    out.extend_from_slice(block); idx.wrapping_mul(16777619) ^ block.len()\n}\n",
-                  b"{\"ts\":\"2026-12-08T19:00:00Z\",\"service\":\"archive-engine\",\"worker\":8,\"codec\":\"deflate\",\"bytes_in\":1048576,\"bytes_out\":245120,\"status\":\"ok\"}\n",
-                  b"export interface ArchiveEntryRow { path: string; size: number; compressedSize: number; method: string; encrypted: boolean; }\n",
-              ]
-              for i in range(300):
-                  sub = mixed / f"pkg_{i // 20:02d}"
-                  sub.mkdir(exist_ok=True)
-                  tpl = tpls[i % 3]
-                  buf = bytearray()
-                  buf.extend(f"// module_{i:04d} revision={i * 17 + 3}\n".encode())
-                  for j in range(900):
-                      buf.extend(f"/* id={i:03d}:{j:04d} */ ".encode())
-                      buf.extend(tpl)
-                  off = (i * 197) % (len(noise_pool) - 2048)
-                  buf.extend(noise_pool[off:off + 2048])
-                  ext = [".rs", ".json", ".ts"][i % 3]
-                  (sub / f"file_{i:04d}{ext}").write_bytes(bytes(buf))
-              bin_dir = mixed / "bin"
-              bin_dir.mkdir()
-              shutil.copy2(FZ, bin_dir / ("fastzip-cli-copy1" + (".exe" if platform.system() == "Windows" else "")))
-              shutil.copy2(FZ, bin_dir / ("fastzip-cli-copy2" + (".exe" if platform.system() == "Windows" else "")))
-              assets = mixed / "assets"
-              assets.mkdir()
-              for i in range(20):
-                  (assets / f"asset_{i:02d}.bin").write_bytes(prng_bytes(1000 + i, 102400))
-
-              single_dir = ROOT / "corpus_single"
-              single_dir.mkdir()
-              single_file = single_dir / "telemetry_128mb.log"
-              target_sz = 128 * 1024 * 1024
-              big_noise = prng_bytes(777, 131072)
-              with open(single_file, "wb") as f:
-                  written = 0
-                  seg = 0
-                  while written < target_sz:
-                      chunk = bytearray()
-                      for k in range(24000):
-                          chunk.extend(f"2026-12-08T19:{seg%60:02d}:{(k//400)%60:02d}.{k%1000:03d}Z tid={k%32:02d} req={seg:03d}_{k:05d} bytes={(k*97)%65536} ok=true\n".encode())
-                      rot = (seg * 4099) % len(big_noise)
-                      chunk.extend(big_noise[rot:] + big_noise[:rot])
-                      rem = target_sz - written
-                      if len(chunk) > rem:
-                          f.write(chunk[:rem])
-                          written += rem
-                      else:
-                          f.write(chunk)
-                          written += len(chunk)
-                      seg += 1
-
-              small_dir = ROOT / "corpus_small2000"
-              small_dir.mkdir()
-              for i in range(2000):
-                  sub = small_dir / f"d_{i // 50:02d}"
-                  sub.mkdir(exist_ok=True)
-                  lines = 15 + (i % 75)
-                  body = f"# small_file_{i:04d}\n".encode()
-                  body += (f"entry_{i:04d}=value_{i*13:06d} payload=fastzip_cross_platform_bench_0123456789abcdef\n".encode()) * lines
-                  off = (i * 73) % (len(noise_pool) - 256)
-                  body += noise_pool[off:off + 256]
-                  (sub / f"f_{i:04d}.txt").write_bytes(body)
-
-              def stats(p):
-                  if p.is_file():
-                      return 1, p.stat().st_size
-                  files = [x for x in p.rglob("*") if x.is_file()]
-                  return len(files), sum(x.stat().st_size for x in files)
-
-              return (mixed, *stats(mixed)), (single_file, *stats(single_file)), (small_dir, *stats(small_dir))
-
-          def count_files(d):
-              return sum(1 for x in Path(d).rglob("*") if x.is_file())
-
-          def clean_dir(d):
-              p = Path(d)
-              if p.exists():
-                  shutil.rmtree(p, ignore_errors=True)
-              p.mkdir(parents=True, exist_ok=True)
-
-          def rm_file(f):
-              p = Path(f)
-              if p.exists():
-                  p.unlink()
-
-          try:
-              host_info = f"OS={platform.system()} {platform.release()} arch={platform.machine()} cores={THREADS} 7z={Z7 or 'none'}"
-              print(f"ENV: {host_info}", flush=True)
-              (mixed_dir, mixed_n, mixed_b), (single_f, single_n, single_b), (small_dir, small_n, small_b) = build_corpora()
-              work = ROOT / "work"
-              work.mkdir()
-              outd = work / "out"
-
-              def v_mixed(): assert count_files(outd) == mixed_n
-              def v_single(): assert count_files(outd) == 1
-              def v_small(): assert count_files(outd) == small_n
-
-              # S1: Mixed Project
-              for fmt, ext in [("ZIP", ".zip"), ("7Z", ".7z"), ("TAR.GZ", ".tar.gz"), ("TAR.LZ4", ".tar.lz4"), ("TAR.ZST", ".tar.zst"), ("TAR.BZ2", ".tar.bz2"), ("TAR.XZ", ".tar.xz")]:
-                  arc = work / f"m{ext}"
-                  measure("S1", f"{fmt} compress", "fastzip", lambda a=arc: run_cmd([str(FZ), "compress", "--level", "normal", "--threads", THREADS, "-o", str(a), str(mixed_dir)]), mixed_b, arc, prep=lambda a=arc: rm_file(a))
-                  measure("S1", f"{fmt} extract", "fastzip", lambda a=arc: run_cmd([str(FZ), "extract", "--overwrite", "overwrite", "-o", str(outd), str(a)]), mixed_b, prep=lambda: clean_dir(outd), verify=v_mixed)
-              measure("S1", "ZIP test", "fastzip", lambda: run_cmd([str(FZ), "test", str(work / "m.zip")]), mixed_b)
-              if Z7:
-                  for fmt, tflag, ext in [("ZIP", "-tzip", ".zip"), ("7Z", "-t7z", ".7z")]:
-                      zarc = work / f"m_7z{ext}"
-                      measure("S1", f"{fmt} compress", "7z", lambda a=zarc, tf=tflag: run_cmd([Z7, "a", "-y", tf, "-mx=5", "-mmt=on", str(a), str(mixed_dir)]), mixed_b, zarc, prep=lambda a=zarc: rm_file(a))
-                      measure("S1", f"{fmt} extract", "7z", lambda a=zarc: run_cmd([Z7, "x", "-y", "-aoa", f"-o{outd}", str(a)]), mixed_b, prep=lambda: clean_dir(outd), verify=v_mixed)
-
-              # S2: Single 128 MB
-              for fmt, ext in [("ZIP", ".zip"), ("GZ", ".log.gz"), ("BZ2", ".log.bz2"), ("XZ", ".log.xz"), ("LZ4", ".log.lz4"), ("ZST", ".log.zst")]:
-                  arc = work / f"s{ext}"
-                  measure("S2", f"{fmt} compress", "fastzip", lambda a=arc: run_cmd([str(FZ), "compress", "--level", "normal", "--threads", THREADS, "-o", str(a), str(single_f)]), single_b, arc, prep=lambda a=arc: rm_file(a))
-                  measure("S2", f"{fmt} extract", "fastzip", lambda a=arc: run_cmd([str(FZ), "extract", "--overwrite", "overwrite", "-o", str(outd), str(a)]), single_b, prep=lambda: clean_dir(outd), verify=v_single)
-              for algo in ["blake3", "sha256", "crc32"]:
-                  measure("S2", f"Checksum {algo.upper()}", "fastzip", lambda al=algo: run_cmd([str(FZ), "checksum", "--algo", al, str(single_f)]), single_b)
-              if Z7:
-                  for fmt, tflag, ext in [("XZ", "-txz", ".log.xz"), ("BZ2", "-tbzip2", ".log.bz2")]:
-                      zarc = work / f"s_7z{ext}"
-                      measure("S2", f"{fmt} compress", "7z", lambda a=zarc, tf=tflag: run_cmd([Z7, "a", "-y", tf, "-mx=5", "-mmt=on", str(a), str(single_f)]), single_b, zarc, prep=lambda a=zarc: rm_file(a))
-                      measure("S2", f"{fmt} extract", "7z", lambda a=zarc: run_cmd([Z7, "x", "-y", "-aoa", f"-o{outd}", str(a)]), single_b, prep=lambda: clean_dir(outd), verify=v_single)
-                  measure("S2", "Checksum SHA256", "7z", lambda: run_cmd([Z7, "h", "-scrcsha256", str(single_f)]), single_b)
-
-              # S3: 2,000 Small Files
-              for fmt, ext in [("ZIP", ".zip"), ("7Z", ".7z"), ("TAR.GZ", ".tar.gz")]:
-                  arc = work / f"k{ext}"
-                  measure("S3", f"{fmt} compress", "fastzip", lambda a=arc: run_cmd([str(FZ), "compress", "--level", "normal", "--threads", THREADS, "-o", str(a), str(small_dir)]), small_b, arc, prep=lambda a=arc: rm_file(a))
-                  measure("S3", f"{fmt} extract", "fastzip", lambda a=arc: run_cmd([str(FZ), "extract", "--overwrite", "overwrite", "-o", str(outd), str(a)]), small_b, prep=lambda: clean_dir(outd), verify=v_small)
-              measure("S3", "ZIP test", "fastzip", lambda: run_cmd([str(FZ), "test", str(work / "k.zip")]), small_b)
-              if Z7:
-                  for fmt, tflag, ext in [("ZIP", "-tzip", ".zip"), ("7Z", "-t7z", ".7z")]:
-                      zarc = work / f"k_7z{ext}"
-                      measure("S3", f"{fmt} compress", "7z", lambda a=zarc, tf=tflag: run_cmd([Z7, "a", "-y", tf, "-mx=5", "-mmt=on", str(a), str(small_dir)]), small_b, zarc, prep=lambda a=zarc: rm_file(a))
-                      measure("S3", f"{fmt} extract", "7z", lambda a=zarc: run_cmd([Z7, "x", "-y", "-aoa", f"-o{outd}", str(a)]), small_b, prep=lambda: clean_dir(outd), verify=v_small)
-
-              md_lines = [
-                  f"### Benchmark Summary (`{platform.system()} {platform.machine()}`, {THREADS} logical cores)",
-                  "",
-                  f"- Environment: `{host_info}`",
-                  f"- Corpora: mixed `{mixed_b/(1024*1024):.2f} MB` ({mixed_n} files), single `{single_b/(1024*1024):.2f} MB`, small `{small_b/(1024*1024):.2f} MB` ({small_n} files)",
-                  "",
-                  "| Scenario | Case | Tool | Median (ms) | Throughput (MB/s) | Output |",
-                  "| :--- | :--- | :--- | ---: | ---: | :--- |",
-              ]
-              for r in RESULTS:
-                  out_s = f"{r['out_mb']:.2f} MB ({r['ratio']:.2f}%)" if r["out_mb"] is not None else "—"
-                  md_lines.append(f"| {r['scenario']} | {r['case']} | `{r['tool']}` | {r['med_ms']:.1f} | {r['mbps']:.1f} | {out_s} |")
-              md = "\n".join(md_lines)
-              print("\n=== BENCHMARK_MARKDOWN_BEGIN ===")
-              print(md)
-              print("=== BENCHMARK_MARKDOWN_END ===")
-              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-              if summary_path:
-                  with open(summary_path, "a", encoding="utf-8") as sf:
-                      sf.write(md + "\n")
-          finally:
-              shutil.rmtree(ROOT, ignore_errors=True)
-          PY
+      - name: Upload benchmark markdown report
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.os }}
+          path: bench-${{ matrix.os }}.md
+          retention-days: 14

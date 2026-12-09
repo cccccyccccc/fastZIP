@@ -40,8 +40,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::encoding::{FilenameEncoding, decode_zip_filename};
-use bzip2::Compression as BzCompression;
-use bzip2::write::BzEncoder;
+use bzip2_turbo::Compression as BzCompression;
+use bzip2_turbo::write::BzEncoder;
 use crc32fast::Hasher as Crc32Hasher;
 use flate2::Compress as RawDeflateCompressor;
 use flate2::Compression as GzCompression;

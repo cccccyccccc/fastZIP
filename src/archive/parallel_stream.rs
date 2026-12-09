@@ -9,8 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
-use bzip2::Compression as BzCompression;
-use bzip2::write::BzEncoder;
+use bzip2_turbo::{Encoder as BzTurboEncoder, EncoderOptions as BzTurboOptions};
 use crc32fast::Hasher as Crc32Hasher;
 use flate2::{
     Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status as FlateStatus,
@@ -886,7 +885,15 @@ pub(crate) fn compress_bzip2_mmap_parallel<W: Write>(
 ) -> io::Result<()> {
     let level = level.clamp(1, 9);
     if mmap.is_empty() {
-        let encoder = BzEncoder::new(Vec::new(), BzCompression::new(level));
+        let encoder = BzTurboEncoder::new(
+            Vec::new(),
+            BzTurboOptions {
+                level,
+                threads: 1,
+                block_size: None,
+                passes: None,
+            },
+        );
         let empty = encoder.finish()?;
         writer.write_all(&empty)?;
         return Ok(());
@@ -907,9 +914,14 @@ pub(crate) fn compress_bzip2_mmap_parallel<W: Write>(
             let start = idx * BZIP2_BLOCK_BYTES;
             let end = (start + BZIP2_BLOCK_BYTES).min(mmap.len());
             let slice = &mmap[start..end];
-            let mut encoder = BzEncoder::new(
+            let mut encoder = BzTurboEncoder::new(
                 Vec::with_capacity(slice.len() / 2 + 256),
-                BzCompression::new(level),
+                BzTurboOptions {
+                    level: level.clamp(1, 9),
+                    threads: 1,
+                    block_size: None,
+                    passes: None,
+                },
             );
             encoder.write_all(slice)?;
             let compressed = encoder.finish()?;
@@ -960,7 +972,15 @@ impl<W: Write> ParallelBzip2Writer<W> {
         let compressed_blocks: Vec<io::Result<Vec<u8>>> = blocks
             .into_par_iter()
             .map(|block| {
-                let mut encoder = BzEncoder::new(Vec::new(), BzCompression::new(level));
+                let mut encoder = BzTurboEncoder::new(
+                    Vec::new(),
+                    BzTurboOptions {
+                        level: level.clamp(1, 9),
+                        threads: 1,
+                        block_size: None,
+                        passes: None,
+                    },
+                );
                 encoder.write_all(&block)?;
                 encoder.finish()
             })
@@ -2117,7 +2137,9 @@ impl<R: Read + Send + 'static> Read for ParallelLz4Reader<R> {
 mod tests {
     use std::io::Read;
 
-    use bzip2::read::MultiBzDecoder;
+    use bzip2_turbo::Compression as BzCompression;
+    use bzip2_turbo::read::MultiBzDecoder;
+    use bzip2_turbo::write::BzEncoder;
     use flate2::read::{GzDecoder, MultiGzDecoder};
 
     use super::*;
@@ -2304,6 +2326,41 @@ mod tests {
             .read_to_end(&mut out_empty)
             .unwrap();
         assert!(out_empty.is_empty());
+    }
+
+    #[test]
+    fn bzip2_handles_large_single_byte_bucket_without_abort() {
+        // Construct a 900 KiB payload with >300 KiB of 0x00 bytes distributed across
+        // pairs/singletons so the 0x00 BWT bucket exceeds 0x40000 (where libbz2-rs-sys 0.2.3
+        // aborted with internal error 1002).
+        let mut payload = Vec::with_capacity(900 * 1024);
+        for i in 0..(300 * 1024) {
+            payload.push(0x00);
+            payload.push(((i * 37) ^ (i >> 3) | 1) as u8);
+            if i % 3 == 0 {
+                payload.push(((i * 13) | 1) as u8);
+            }
+            if payload.len() >= 900 * 1024 {
+                break;
+            }
+        }
+        payload.truncate(900 * 1024);
+
+        let mut writer = ParallelBzip2Writer::new(Vec::new(), 6, 4);
+        writer.write_all(&payload).unwrap();
+        let compressed = writer.finish().unwrap();
+
+        let mut out_std = Vec::new();
+        MultiBzDecoder::new(Cursor::new(&compressed))
+            .read_to_end(&mut out_std)
+            .unwrap();
+        assert_eq!(out_std, payload);
+
+        let mut out_par = Vec::new();
+        open_parallel_bzip2_reader(Cursor::new(compressed))
+            .read_to_end(&mut out_par)
+            .unwrap();
+        assert_eq!(out_par, payload);
     }
 
     #[test]

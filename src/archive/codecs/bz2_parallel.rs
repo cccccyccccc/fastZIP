@@ -250,8 +250,8 @@ pub(crate) fn try_test_bz2_mmap_parallel(mmap: &[u8]) -> Option<io::Result<u64>>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bzip2::Compression as BzCompression;
-    use bzip2::write::BzEncoder;
+    use bzip2_turbo::Compression as BzCompression;
+    use bzip2_turbo::write::BzEncoder;
     use tempfile::tempdir;
 
     use crate::archive::parallel_stream::compress_bzip2_mmap_parallel;
