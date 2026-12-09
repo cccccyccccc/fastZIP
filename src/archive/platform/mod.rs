@@ -240,6 +240,40 @@ pub(crate) fn copy_file_range_exact(
 #[cfg(target_os = "linux")]
 pub(crate) type DirFdCache = linux::DirFdCache;
 
+#[cfg(target_os = "linux")]
+pub(crate) type SmallFileBatchWriter = linux::SmallFileBatchWriter;
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct SmallFileBatchWriter {
+    dir_cache: DirFdCache,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl SmallFileBatchWriter {
+    pub(crate) fn new() -> Self {
+        Self {
+            dir_cache: DirFdCache::new(),
+        }
+    }
+
+    pub(crate) fn dir_cache_mut(&mut self) -> &mut DirFdCache {
+        &mut self.dir_cache
+    }
+
+    pub(crate) fn create_file(&mut self, path: &Path, expected_size: u64) -> io::Result<File> {
+        self.dir_cache.create_file(path, expected_size)
+    }
+
+    pub(crate) fn write_batch(&mut self, items: &[(&Path, &[u8])]) -> io::Result<()> {
+        use std::io::Write;
+        for &(path, data) in items {
+            let mut out = self.dir_cache.create_file(path, data.len() as u64)?;
+            out.write_all(data)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(crate) struct DirFdCache;
 
@@ -393,5 +427,37 @@ mod tests {
         assert_eq!(read_back.len(), total as usize);
         assert!(read_back[..64 * 1024].iter().all(|&b| b == 0xAA));
         assert!(read_back[64 * 1024..].iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn small_file_batch_writer_roundtrip() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("b")).unwrap();
+
+        let mut payloads = Vec::with_capacity(64);
+        let mut paths = Vec::with_capacity(64);
+        for i in 0..64usize {
+            let sub = if i % 2 == 0 { "a" } else { "b" };
+            paths.push(dir.path().join(sub).join(format!("item_{i:02}.bin")));
+            let data = match i % 3 {
+                0 => Vec::new(),
+                1 => vec![(i as u8).wrapping_mul(3); 512],
+                _ => vec![(i as u8).wrapping_add(7); 32 * 1024],
+            };
+            payloads.push(data);
+        }
+
+        let refs: Vec<(&Path, &[u8])> = paths
+            .iter()
+            .zip(payloads.iter())
+            .map(|(p, d)| (p.as_path(), d.as_slice()))
+            .collect();
+        let mut writer = SmallFileBatchWriter::new();
+        writer.write_batch(&refs).unwrap();
+
+        for (p, expected) in paths.iter().zip(payloads.iter()) {
+            assert_eq!(std::fs::read(p).unwrap(), *expected);
+        }
     }
 }

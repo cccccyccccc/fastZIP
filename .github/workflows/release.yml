@@ -39,7 +39,6 @@ jobs:
           rustup default stable
 
       - name: Setup Python
-        if: runner.os == 'Windows' || runner.os == 'Linux'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -74,8 +73,7 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Generate PGO profile (Windows / Linux native)
-        if: runner.os == 'Windows' || runner.os == 'Linux'
+      - name: Generate PGO profile (Windows / Linux / macOS native)
         shell: bash
         run: |
           set -euo pipefail
@@ -89,6 +87,11 @@ jobs:
             LLVM_PROFDATA="$(cygpath -m "$SYSROOT")/lib/rustlib/$HOST/bin/llvm-profdata.exe"
             TARGET_RUSTFLAGS_VAR="CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"
             CLI_BIN="target/${{ matrix.target }}/release/fastzip-cli.exe"
+          elif [[ "${{ runner.os }}" == "macOS" ]]; then
+            PGO_NATIVE="$PGO_DIR"
+            LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST/bin/llvm-profdata"
+            TARGET_RUSTFLAGS_VAR="CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS"
+            CLI_BIN="target/${{ matrix.target }}/release/fastzip-cli"
           else
             PGO_NATIVE="$PGO_DIR"
             LLVM_PROFDATA="$SYSROOT/lib/rustlib/$HOST/bin/llvm-profdata"
@@ -105,7 +108,7 @@ jobs:
           cargo build --no-default-features --release --target ${{ matrix.target }} --bin fastzip-cli
 
           python - "$CLI_BIN" "$PGO_DIR" <<'PY'
-          import os, shutil, subprocess, sys, tempfile
+          import gzip, os, shutil, subprocess, sys, tempfile, zipfile
           from pathlib import Path
 
           cli, pgo_dir = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
@@ -118,21 +121,57 @@ jobs:
                   sub = src / f"d_{i // 8:02d}"
                   sub.mkdir(exist_ok=True)
                   (sub / f"f_{i:02d}.rs").write_bytes(f"// {i}\n".encode() + block)
+              # Multi-version cross-folder clones to exercise SimHash clustering
+              (src / "d_00" / "clone_a.txt").write_bytes(block[:16384])
+              (src / "d_05" / "renamed_clone.cfg").write_bytes(block[:16384] + b"// v2\n")
+
+              small_src = work / "small"
+              small_src.mkdir()
+              for i in range(120):
+                  (small_src / f"s_{i:03d}.json").write_bytes(f'{{"id":{i},"status":"ok"}}\n'.encode() * 20)
+
               big = work / "big.log"
               big.write_bytes((b"2026-12-08T20:00:00Z INFO frame_chunk=ok bytes=4096 status=200\n" * 200000)[:16 * 1024 * 1024])
               out_dir = work / "out"
-              for ext in [".zip", ".7z", ".tar.gz", ".tar.zst", ".tar.lz4", ".tar.bz2"]:
-                  arc = work / f"m{ext}"
-                  subprocess.run([str(cli), "compress", "--level", "normal", "-o", str(arc), str(src)], check=True)
-                  subprocess.run([str(cli), "test", str(arc)], check=True)
-                  shutil.rmtree(out_dir, ignore_errors=True)
-                  subprocess.run([str(cli), "extract", "--overwrite", "overwrite", "-o", str(out_dir), str(arc)], check=True)
-              for ext in [".xz", ".zst", ".lz4"]:
-                  arc = work / f"b{ext}"
-                  subprocess.run([str(cli), "compress", "--level", "normal", "-o", str(arc), str(big)], check=True)
-                  subprocess.run([str(cli), "test", str(arc)], check=True)
-                  shutil.rmtree(out_dir, ignore_errors=True)
-                  subprocess.run([str(cli), "extract", "--overwrite", "overwrite", "-o", str(out_dir), str(arc)], check=True)
+
+              # Train Fastest (deflate_turbo + liblz4), Normal (libdeflater + XZ/BZ2/7Z), and Ultra (Zopfli)
+              for lvl in ["fastest", "normal"]:
+                  for ext in [".zip", ".7z", ".tar", ".tar.gz", ".tar.zst", ".tar.lz4", ".tar.bz2"]:
+                      arc = work / f"m_{lvl}{ext}"
+                      subprocess.run([str(cli), "compress", "--level", lvl, "-o", str(arc), str(src)], check=True)
+                      subprocess.run([str(cli), "test", str(arc)], check=True)
+                      shutil.rmtree(out_dir, ignore_errors=True)
+                      subprocess.run([str(cli), "extract", "--overwrite", "overwrite", "-o", str(out_dir), str(arc)], check=True)
+
+              ultra_zip = work / "ultra_small.zip"
+              subprocess.run([str(cli), "compress", "--level", "ultra", "-o", str(ultra_zip), str(small_src)], check=True)
+              subprocess.run([str(cli), "test", str(ultra_zip)], check=True)
+              shutil.rmtree(out_dir, ignore_errors=True)
+              subprocess.run([str(cli), "extract", "--overwrite", "overwrite", "-o", str(out_dir), str(ultra_zip)], check=True)
+
+              for lvl in ["fastest", "normal"]:
+                  for ext in [".gz", ".xz", ".zst", ".lz4", ".bz2"]:
+                      arc = work / f"b_{lvl}{ext}"
+                      subprocess.run([str(cli), "compress", "--level", lvl, "-o", str(arc), str(big)], check=True)
+                      subprocess.run([str(cli), "test", str(arc)], check=True)
+                      shutil.rmtree(out_dir, ignore_errors=True)
+                      subprocess.run([str(cli), "extract", "--overwrite", "overwrite", "-o", str(out_dir), str(arc)], check=True)
+
+              # External std gzip + zip to train rapidgzip (deflate_rapid) speculative window paths
+              ext_gz = work / "ext_std.log.gz"
+              with gzip.open(ext_gz, "wb", compresslevel=6) as gz:
+                  gz.write(big.read_bytes())
+              subprocess.run([str(cli), "test", str(ext_gz)], check=True)
+              shutil.rmtree(out_dir, ignore_errors=True)
+              subprocess.run([str(cli), "extract", "--overwrite", "overwrite", "-o", str(out_dir), str(ext_gz)], check=True)
+
+              ext_zip = work / "ext_std.zip"
+              with zipfile.ZipFile(ext_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                  zf.write(big, arcname="big.log")
+              subprocess.run([str(cli), "test", str(ext_zip)], check=True)
+              shutil.rmtree(out_dir, ignore_errors=True)
+              subprocess.run([str(cli), "extract", "--overwrite", "overwrite", "-o", str(out_dir), str(ext_zip)], check=True)
+
               for algo in ["blake3", "sha256", "crc32"]:
                   subprocess.run([str(cli), "checksum", "--algo", algo, str(big)], check=True)
           finally:
@@ -152,7 +191,6 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }} --bin fastzip-cli
 
       - name: Clean PGO artifacts
-        if: runner.os == 'Windows' || runner.os == 'Linux'
         shell: bash
         run: rm -rf "$RUNNER_TEMP/fastzip-pgo"
 
@@ -224,7 +262,6 @@ jobs:
           rustup default stable
 
       - name: Setup Python
-        if: runner.os == 'Windows' || runner.os == 'Linux'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"

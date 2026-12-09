@@ -2087,66 +2087,139 @@ where
                     let closer = Arc::clone(closer);
                     io_handles.push(scope.spawn(move || {
                         platform::configure_worker_thread();
-                        let mut dir_cache = platform::DirFdCache::new();
-                        loop {
-                            let mut job = {
-                                let (lock, cvar) = &*q;
-                                let Ok(mut guard) = lock.lock() else {
-                                    break;
-                                };
-                                while guard.jobs.is_empty() && !guard.closed {
-                                    guard = match cvar.wait(guard) {
-                                        Ok(g) => g,
-                                        Err(_) => return,
+                        #[cfg(target_os = "linux")]
+                        {
+                            let mut batch_writer = platform::SmallFileBatchWriter::new();
+                            let mut drained = Vec::with_capacity(32);
+                            loop {
+                                drained.clear();
+                                {
+                                    let (lock, cvar) = &*q;
+                                    let Ok(mut guard) = lock.lock() else {
+                                        break;
                                     };
-                                }
-                                match guard.jobs.pop_front() {
-                                    Some(j) => {
-                                        cvar.notify_all();
-                                        j
+                                    while guard.jobs.is_empty() && !guard.closed {
+                                        guard = match cvar.wait(guard) {
+                                            Ok(g) => g,
+                                            Err(_) => return,
+                                        };
                                     }
-                                    None => break,
-                                }
-                            };
-
-                            if !cancel_ref.load(Ordering::Relaxed) {
-                                let res = (|| -> io::Result<File> {
-                                    let mut out = dir_cache
-                                        .create_file(&job.destination, job.data.len() as u64)?;
-                                    out.write_all(&job.data)?;
-                                    Ok(out)
-                                })();
-                                match res {
-                                    Ok(out) => {
-                                        closer.close(out);
-                                        if !job.data.is_empty() {
-                                            prog_ref.fetch_add(
-                                                job.data.len() as u64,
-                                                Ordering::Relaxed,
-                                            );
+                                    while drained.len() < 32 {
+                                        if let Some(j) = guard.jobs.pop_front() {
+                                            drained.push(j);
+                                        } else {
+                                            break;
                                         }
                                     }
-                                    Err(err) => {
-                                        let _ = fs::remove_file(&job.destination);
-                                        cancel_ref.store(true, Ordering::Relaxed);
-                                        if let Ok(mut slot) = err_slot.lock()
-                                            && slot.is_none()
+                                    if !drained.is_empty() {
+                                        cvar.notify_all();
+                                    } else {
+                                        break;
+                                    }
+                                }
+
+                                if !cancel_ref.load(Ordering::Relaxed) {
+                                    let refs: Vec<(&Path, &[u8])> = drained
+                                        .iter()
+                                        .map(|j| (j.destination.as_path(), j.data.as_slice()))
+                                        .collect();
+                                    match batch_writer.write_batch(&refs) {
+                                        Ok(()) => {
+                                            let batch_bytes: u64 =
+                                                drained.iter().map(|j| j.data.len() as u64).sum();
+                                            if batch_bytes > 0 {
+                                                prog_ref.fetch_add(batch_bytes, Ordering::Relaxed);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            cancel_ref.store(true, Ordering::Relaxed);
+                                            if let Ok(mut slot) = err_slot.lock()
+                                                && slot.is_none()
+                                            {
+                                                *slot = Some(format!(
+                                                    "Failed batched ZIP write: {err}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if let Ok(mut pool) = recycle.lock() {
+                                    for mut job in drained.drain(..) {
+                                        if job.data.capacity() <= ZIP_WRITE_POOL_INLINE_MAX_BYTES
+                                            && pool.len() < ZIP_WRITE_POOL_RECYCLE_CAP
                                         {
-                                            *slot = Some(format!(
-                                                "Failed to write {}: {err}",
-                                                job.destination.display()
-                                            ));
+                                            job.data.clear();
+                                            pool.push(job.data);
                                         }
                                     }
                                 }
                             }
+                            let _ = closer;
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let mut dir_cache = platform::DirFdCache::new();
+                            loop {
+                                let mut job = {
+                                    let (lock, cvar) = &*q;
+                                    let Ok(mut guard) = lock.lock() else {
+                                        break;
+                                    };
+                                    while guard.jobs.is_empty() && !guard.closed {
+                                        guard = match cvar.wait(guard) {
+                                            Ok(g) => g,
+                                            Err(_) => return,
+                                        };
+                                    }
+                                    match guard.jobs.pop_front() {
+                                        Some(j) => {
+                                            cvar.notify_all();
+                                            j
+                                        }
+                                        None => break,
+                                    }
+                                };
 
-                            if job.data.capacity() <= ZIP_WRITE_POOL_INLINE_MAX_BYTES
-                                && let Ok(mut pool) = recycle.lock()
-                                && pool.len() < ZIP_WRITE_POOL_RECYCLE_CAP
-                            {
-                                job.data.clear();
-                                pool.push(job.data);
+                                if !cancel_ref.load(Ordering::Relaxed) {
+                                    let res = (|| -> io::Result<File> {
+                                        let mut out = dir_cache
+                                            .create_file(&job.destination, job.data.len() as u64)?;
+                                        out.write_all(&job.data)?;
+                                        Ok(out)
+                                    })();
+                                    match res {
+                                        Ok(out) => {
+                                            closer.close(out);
+                                            if !job.data.is_empty() {
+                                                prog_ref.fetch_add(
+                                                    job.data.len() as u64,
+                                                    Ordering::Relaxed,
+                                                );
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let _ = fs::remove_file(&job.destination);
+                                            cancel_ref.store(true, Ordering::Relaxed);
+                                            if let Ok(mut slot) = err_slot.lock()
+                                                && slot.is_none()
+                                            {
+                                                *slot = Some(format!(
+                                                    "Failed to write {}: {err}",
+                                                    job.destination.display()
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if job.data.capacity() <= ZIP_WRITE_POOL_INLINE_MAX_BYTES
+                                    && let Ok(mut pool) = recycle.lock()
+                                    && pool.len() < ZIP_WRITE_POOL_RECYCLE_CAP
+                                {
+                                    job.data.clear();
+                                    pool.push(job.data);
+                                }
                             }
                         }
                     }));
@@ -2783,6 +2856,12 @@ where
     let is_single_file = matches!(input_reader, ArchiveInputReader::Single(_));
     let mut archive_reader = SevenZReader::new(input_reader, password.clone())
         .map_err(|error| map_sevenz_password_error(path, error, "read"))?;
+    if is_single_file {
+        archive_reader.set_input_complete(true);
+        if let Ok(pos_file) = native::open_file_sequential(path) {
+            archive_reader.set_positional_source(pos_file);
+        }
+    }
     let mut report = ExtractionReport::new(options.output_dir.clone());
     let mut known_dirs: HashSet<PathBuf> = HashSet::new();
 
@@ -2835,6 +2914,7 @@ where
 
         let block_count = parsed.blocks.len();
         let threads_per_block = (cpu_count / block_count.max(1)).clamp(1, 8) as u32;
+        let closer = Arc::new(native::DeferredFileCloser::new((cpu_count / 4).clamp(2, 6)));
         let files_written_acc = AtomicU64::new(report.files_written as u64);
         let progress_acc = AtomicU64::new(0);
         let cancel_flag = AtomicBool::new(false);
@@ -2849,16 +2929,16 @@ where
                             bail!("Operation canceled");
                         }
                         let mut source = native::open_archive_buffered(path)?;
-                        let decoder = SevenZBlockDecoder::new(
+                        let mut decoder = SevenZBlockDecoder::new(
                             threads_per_block,
                             block_index,
                             &parsed,
                             &password,
                             &mut source,
-                        )
-                        .with_adaptive_lzma2();
+                        );
+                        decoder.set_input_complete(true);
                         decoder
-                            .for_each_entries(&mut |entry, reader| {
+                            .for_each_entries_direct(&mut |entry, reader| {
                                 if cancel_flag.load(Ordering::Relaxed) {
                                     return Err(io::Error::new(
                                         io::ErrorKind::Interrupted,
@@ -2873,14 +2953,15 @@ where
                                 if safe_path.as_os_str().is_empty() || plan.should_skip(&safe_path)
                                 {
                                     // Drain unread stream bytes so subsequent files in the solid block align cleanly.
-                                    io::copy(reader, &mut io::sink()).map_err(|e| {
+                                    reader.write_rest(&mut io::sink()).map_err(|e| {
                                         io::Error::other(format!("7Z skip drain error: {e}"))
                                     })?;
                                     return Ok(true);
                                 }
                                 let destination = resolve_output_path(&safe_path, options, plan)
                                     .map_err(|error| io::Error::other(error.to_string()))?;
-                                let can_write = if destination.exists() {
+                                let exists = destination.exists();
+                                let can_write = if exists {
                                     match options.overwrite_mode {
                                         OverwriteMode::Overwrite => {
                                             if destination.is_dir() {
@@ -2905,9 +2986,61 @@ where
                                     true
                                 };
                                 if !can_write {
-                                    io::copy(reader, &mut io::sink()).map_err(|e| {
+                                    reader.write_rest(&mut io::sink()).map_err(|e| {
                                         io::Error::other(format!("7Z skip drain error: {e}"))
                                     })?;
+                                    return Ok(true);
+                                }
+
+                                if !options.scan_files && !exists {
+                                    let norm = platform::normalize_fs_path(&destination);
+                                    let out_file = File::create(norm.as_ref()).map_err(|e| {
+                                        io::Error::other(format!(
+                                            "Failed to create {}: {e}",
+                                            destination.display()
+                                        ))
+                                    })?;
+                                    native::preallocate_file(&out_file, entry.size);
+                                    struct DirectProgressSink<'a> {
+                                        file: File,
+                                        progress: &'a AtomicU64,
+                                        cancel: &'a AtomicBool,
+                                    }
+                                    impl Write for DirectProgressSink<'_> {
+                                        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                                            if self.cancel.load(Ordering::Relaxed) {
+                                                return Err(io::Error::new(
+                                                    io::ErrorKind::Interrupted,
+                                                    "Operation canceled",
+                                                ));
+                                            }
+                                            self.file.write_all(buf)?;
+                                            if !buf.is_empty() {
+                                                self.progress
+                                                    .fetch_add(buf.len() as u64, Ordering::Relaxed);
+                                            }
+                                            Ok(buf.len())
+                                        }
+                                        fn flush(&mut self) -> io::Result<()> {
+                                            Ok(())
+                                        }
+                                    }
+                                    let mut sink = DirectProgressSink {
+                                        file: out_file,
+                                        progress: &progress_acc,
+                                        cancel: &cancel_flag,
+                                    };
+                                    if let Err(err) = reader.write_rest(&mut sink) {
+                                        drop(sink);
+                                        let _ = fs::remove_file(norm.as_ref());
+                                        return Err(io::Error::other(format!(
+                                            "Failed to extract {}: {err}",
+                                            destination.display()
+                                        ))
+                                        .into());
+                                    }
+                                    closer.close(sink.file);
+                                    files_written_acc.fetch_add(1, Ordering::Relaxed);
                                     return Ok(true);
                                 }
 
@@ -2958,6 +3091,7 @@ where
                 .join()
                 .map_err(|_| anyhow!("Parallel 7Z extraction worker panicked"))?
         });
+        drop(closer);
         block_result?;
         report.files_written = files_written_acc.load(Ordering::Relaxed) as usize;
         return Ok(report);
@@ -2970,12 +3104,11 @@ where
         .filter(|f| !f.is_directory() && f.has_stream)
         .count();
 
-    if options.scan_files || total_file_entries < 32 {
+    if options.scan_files {
         archive_reader.set_thread_count(cpu_count.clamp(1, 16) as u32);
-        archive_reader.set_adaptive_lzma2(true);
 
         archive_reader
-            .for_each_entries(|entry, reader| {
+            .for_each_entries_direct(|entry, reader| {
                 if should_cancel() {
                     return Err(
                         io::Error::new(io::ErrorKind::Interrupted, "Operation canceled").into(),
@@ -3034,6 +3167,355 @@ where
         return Ok(report);
     }
 
+    if total_file_entries < 32 {
+        const SEVENZ_STREAM_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+        const SEVENZ_STREAM_CHUNK_POOL_CAP: usize = 10;
+
+        enum SevenZStreamWriteCmd {
+            BeginFile {
+                destination: PathBuf,
+                expected_size: u64,
+            },
+            WriteChunk(Vec<u8>),
+            EndFile,
+            Barrier(mpsc::SyncSender<()>),
+        }
+
+        let recycled_chunks = Arc::new(Mutex::new(Vec::<Vec<u8>>::with_capacity(
+            SEVENZ_STREAM_CHUNK_POOL_CAP,
+        )));
+        let progress_acc = Arc::new(AtomicU64::new(0));
+        let files_written_acc = Arc::new(AtomicU64::new(0));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let first_error = Arc::new(Mutex::new(Option::<String>::None));
+        let mut seen_destinations: HashSet<PathBuf> = HashSet::new();
+
+        archive_reader.set_thread_count(cpu_count.clamp(1, 16) as u32);
+        let (tx, rx) = mpsc::sync_channel::<SevenZStreamWriteCmd>(8);
+
+        let scope_res = std::thread::scope(|scope| -> Result<()> {
+            let recycle_worker = Arc::clone(&recycled_chunks);
+            let prog_worker = Arc::clone(&progress_acc);
+            let fw_worker = Arc::clone(&files_written_acc);
+            let cancel_worker = Arc::clone(&cancel_flag);
+            let err_worker = Arc::clone(&first_error);
+
+            let worker_handle = scope.spawn(move || {
+                let mut current_file: Option<(PathBuf, File)> = None;
+                let mut closer = native::DeferredFileCloser::new(2);
+                let mut failed = false;
+
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        SevenZStreamWriteCmd::BeginFile {
+                            destination,
+                            expected_size,
+                        } => {
+                            drop(current_file.take());
+                            if failed || cancel_worker.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let norm = platform::normalize_fs_path(&destination);
+                            match File::create(norm.as_ref()) {
+                                Ok(file) => {
+                                    native::preallocate_file(&file, expected_size);
+                                    current_file = Some((destination, file));
+                                }
+                                Err(err) => {
+                                    failed = true;
+                                    cancel_worker.store(true, Ordering::Relaxed);
+                                    if let Ok(mut slot) = err_worker.lock()
+                                        && slot.is_none()
+                                    {
+                                        *slot = Some(format!(
+                                            "Failed to create {}: {err}",
+                                            destination.display()
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        SevenZStreamWriteCmd::WriteChunk(mut buf) => {
+                            if !failed
+                                && !cancel_worker.load(Ordering::Relaxed)
+                                && let Some((ref dest, ref mut file)) = current_file
+                            {
+                                if let Err(err) = file.write_all(&buf) {
+                                    let dest_display = dest.display().to_string();
+                                    let norm = platform::normalize_fs_path(dest).into_owned();
+                                    drop(current_file.take());
+                                    let _ = fs::remove_file(&norm);
+                                    failed = true;
+                                    cancel_worker.store(true, Ordering::Relaxed);
+                                    if let Ok(mut slot) = err_worker.lock()
+                                        && slot.is_none()
+                                    {
+                                        *slot =
+                                            Some(format!("Failed to write {dest_display}: {err}"));
+                                    }
+                                } else if !buf.is_empty() {
+                                    prog_worker.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                                }
+                            }
+                            if buf.capacity() <= SEVENZ_STREAM_CHUNK_BYTES * 2
+                                && let Ok(mut pool) = recycle_worker.lock()
+                                && pool.len() < SEVENZ_STREAM_CHUNK_POOL_CAP
+                            {
+                                buf.clear();
+                                pool.push(buf);
+                            }
+                        }
+                        SevenZStreamWriteCmd::EndFile => {
+                            if let Some((dest, file)) = current_file.take() {
+                                if failed || cancel_worker.load(Ordering::Relaxed) {
+                                    drop(file);
+                                    let norm = platform::normalize_fs_path(&dest);
+                                    let _ = fs::remove_file(norm.as_ref());
+                                } else {
+                                    closer.close(file);
+                                    fw_worker.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        SevenZStreamWriteCmd::Barrier(ack) => {
+                            drop(current_file.take());
+                            closer = native::DeferredFileCloser::new(2);
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+                if let Some((dest, file)) = current_file.take() {
+                    drop(file);
+                    let norm = platform::normalize_fs_path(&dest);
+                    let _ = fs::remove_file(norm.as_ref());
+                }
+            });
+
+            struct SevenZChunkedStreamSink<'a, F, C>
+            where
+                F: FnMut(u64),
+                C: FnMut() -> bool,
+            {
+                tx: &'a mpsc::SyncSender<SevenZStreamWriteCmd>,
+                recycled: &'a Arc<Mutex<Vec<Vec<u8>>>>,
+                cur_buf: Vec<u8>,
+                cancel_flag: &'a AtomicBool,
+                should_cancel: &'a mut C,
+                progress: &'a mut F,
+                progress_acc: &'a AtomicU64,
+            }
+
+            impl<F, C> SevenZChunkedStreamSink<'_, F, C>
+            where
+                F: FnMut(u64),
+                C: FnMut() -> bool,
+            {
+                fn take_buf(&self) -> Vec<u8> {
+                    self.recycled
+                        .lock()
+                        .ok()
+                        .and_then(|mut pool| pool.pop())
+                        .unwrap_or_else(|| Vec::with_capacity(SEVENZ_STREAM_CHUNK_BYTES))
+                }
+
+                fn drain_progress(&mut self) {
+                    let delta = self.progress_acc.swap(0, Ordering::Relaxed);
+                    if delta > 0 {
+                        (self.progress)(delta);
+                    }
+                }
+
+                fn send_full_chunk(&mut self) -> io::Result<()> {
+                    let next = self.take_buf();
+                    let full = std::mem::replace(&mut self.cur_buf, next);
+                    self.tx
+                        .send(SevenZStreamWriteCmd::WriteChunk(full))
+                        .map_err(|_| io::Error::other("7Z I/O writer stopped"))?;
+                    self.drain_progress();
+                    Ok(())
+                }
+
+                fn finish(mut self) -> io::Result<()> {
+                    if !self.cur_buf.is_empty() {
+                        let tail = std::mem::take(&mut self.cur_buf);
+                        self.tx
+                            .send(SevenZStreamWriteCmd::WriteChunk(tail))
+                            .map_err(|_| io::Error::other("7Z I/O writer stopped"))?;
+                    }
+                    self.tx
+                        .send(SevenZStreamWriteCmd::EndFile)
+                        .map_err(|_| io::Error::other("7Z I/O writer stopped"))?;
+                    self.drain_progress();
+                    Ok(())
+                }
+            }
+
+            impl<F, C> Write for SevenZChunkedStreamSink<'_, F, C>
+            where
+                F: FnMut(u64),
+                C: FnMut() -> bool,
+            {
+                fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
+                    if (self.should_cancel)() || self.cancel_flag.load(Ordering::Relaxed) {
+                        self.cancel_flag.store(true, Ordering::Relaxed);
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "Operation canceled",
+                        ));
+                    }
+                    let total = data.len();
+                    while !data.is_empty() {
+                        if self.cur_buf.capacity() == 0 {
+                            self.cur_buf = self.take_buf();
+                        }
+                        let space = SEVENZ_STREAM_CHUNK_BYTES.saturating_sub(self.cur_buf.len());
+                        let take = data.len().min(space);
+                        self.cur_buf.extend_from_slice(&data[..take]);
+                        data = &data[take..];
+                        if self.cur_buf.len() >= SEVENZ_STREAM_CHUNK_BYTES {
+                            self.send_full_chunk()?;
+                        }
+                    }
+                    Ok(total)
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    self.drain_progress();
+                    Ok(())
+                }
+            }
+
+            let read_res = archive_reader
+                .for_each_entries_direct(|entry, reader| {
+                    let delta = progress_acc.swap(0, Ordering::Relaxed);
+                    if delta > 0 {
+                        progress(delta);
+                    }
+                    if should_cancel() || cancel_flag.load(Ordering::Relaxed) {
+                        cancel_flag.store(true, Ordering::Relaxed);
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "Operation canceled",
+                        )
+                        .into());
+                    }
+
+                    let raw_path = Path::new(entry.name());
+                    if contains_unsafe_components(raw_path) {
+                        return Err(io::Error::other(format!(
+                            "7Z archive contains an unsafe entry path: {}",
+                            entry.name()
+                        ))
+                        .into());
+                    }
+
+                    let safe_path = sanitize_relative_path(raw_path);
+                    if safe_path.as_os_str().is_empty() || plan.should_skip(&safe_path) {
+                        return Ok(true);
+                    }
+
+                    let destination = resolve_output_path(&safe_path, options, plan)
+                        .map_err(|error| io::Error::other(error.to_string()))?;
+
+                    if entry.is_directory() {
+                        ensure_directory_cached(&destination, &mut report, &mut known_dirs)
+                            .map_err(|error| io::Error::other(error.to_string()))?;
+                        return Ok(true);
+                    }
+
+                    if let Some(parent) = destination.parent() {
+                        ensure_directory_cached(parent, &mut report, &mut known_dirs)
+                            .map_err(|error| io::Error::other(error.to_string()))?;
+                    }
+
+                    if !destination.exists() && seen_destinations.insert(destination.clone()) {
+                        tx.send(SevenZStreamWriteCmd::BeginFile {
+                            destination: destination.clone(),
+                            expected_size: entry.size,
+                        })
+                        .map_err(|_| io::Error::other("7Z I/O writer stopped"))?;
+
+                        if entry.has_stream && entry.size > 0 {
+                            let mut sink = SevenZChunkedStreamSink {
+                                tx: &tx,
+                                recycled: &recycled_chunks,
+                                cur_buf: Vec::new(),
+                                cancel_flag: &cancel_flag,
+                                should_cancel,
+                                progress,
+                                progress_acc: &progress_acc,
+                            };
+                            reader.write_rest(&mut sink).map_err(|e| {
+                                io::Error::other(format!(
+                                    "Failed to extract {}: {e}",
+                                    destination.display()
+                                ))
+                            })?;
+                            sink.finish().map_err(|e| {
+                                io::Error::other(format!(
+                                    "Failed to flush {}: {e}",
+                                    destination.display()
+                                ))
+                            })?;
+                        } else {
+                            tx.send(SevenZStreamWriteCmd::EndFile)
+                                .map_err(|_| io::Error::other("7Z I/O writer stopped"))?;
+                        }
+                    } else {
+                        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+                        let _ = tx.send(SevenZStreamWriteCmd::Barrier(ack_tx));
+                        let _ = ack_rx.recv();
+                        let delta = progress_acc.swap(0, Ordering::Relaxed);
+                        if delta > 0 {
+                            progress(delta);
+                        }
+                        seen_destinations.insert(destination.clone());
+                        if !prepare_output_file_cached(
+                            &destination,
+                            options.overwrite_mode,
+                            &mut report,
+                            &mut known_dirs,
+                        )
+                        .map_err(|error| io::Error::other(error.to_string()))?
+                        {
+                            return Ok(true);
+                        }
+                        extract_stream_to_destination(
+                            reader,
+                            &destination,
+                            &mut report,
+                            progress,
+                            should_cancel,
+                            options.scan_files,
+                            Some(entry.size),
+                        )
+                        .map_err(|error| io::Error::other(error.to_string()))?;
+                    }
+
+                    Ok(true)
+                })
+                .map_err(|error| map_sevenz_password_error(path, error, "extract"));
+
+            drop(tx);
+            let _ = worker_handle.join();
+
+            let delta = progress_acc.swap(0, Ordering::Relaxed);
+            if delta > 0 {
+                progress(delta);
+            }
+            if let Ok(mut slot) = first_error.lock()
+                && let Some(err_msg) = slot.take()
+            {
+                bail!("{err_msg}");
+            }
+            read_res
+        });
+
+        scope_res?;
+        report.files_written += files_written_acc.load(Ordering::Relaxed) as usize;
+        return Ok(report);
+    }
+
     const SEVENZ_PIPELINE_INLINE_MAX_BYTES: u64 = 2 * 1024 * 1024;
     const SEVENZ_BUFFER_RECYCLE_CAP: usize = 32;
 
@@ -3069,7 +3551,6 @@ where
     let mut seen_destinations: HashSet<PathBuf> = HashSet::new();
 
     archive_reader.set_thread_count(cpu_count.clamp(1, 16) as u32);
-    archive_reader.set_adaptive_lzma2(true);
     let closer = Arc::new(native::DeferredFileCloser::new(io_threads));
 
     let scope_res = std::thread::scope(|scope| -> Result<()> {
@@ -3105,8 +3586,9 @@ where
                     };
 
                     if !cancel.load(Ordering::Relaxed) {
+                        let norm = platform::normalize_fs_path(&job.destination);
                         let write_res = (|| -> io::Result<File> {
-                            let mut out = File::create(&job.destination)?;
+                            let mut out = File::create(norm.as_ref())?;
                             native::preallocate_file(&out, job.data.len() as u64);
                             out.write_all(&job.data)?;
                             Ok(out)
@@ -3121,7 +3603,7 @@ where
                                 fw.fetch_add(1, Ordering::Relaxed);
                             }
                             Err(err) => {
-                                let _ = fs::remove_file(&job.destination);
+                                let _ = fs::remove_file(norm.as_ref());
                                 cancel.store(true, Ordering::Relaxed);
                                 if let Ok(mut slot) = err_slot.lock()
                                     && slot.is_none()
@@ -3153,7 +3635,7 @@ where
         }
 
         let read_res = archive_reader
-            .for_each_entries(|entry, reader| {
+            .for_each_entries_direct(|entry, reader| {
                 let delta = progress_acc.swap(0, Ordering::Relaxed);
                 if delta > 0 {
                     progress(delta);
@@ -3208,7 +3690,7 @@ where
                     if buf.capacity() < expected {
                         buf.reserve(expected);
                     }
-                    reader.read_to_end(&mut buf).map_err(|e| {
+                    reader.write_rest(&mut buf).map_err(|e| {
                         io::Error::other(format!(
                             "Failed to extract {}: {e}",
                             destination.display()
@@ -5181,11 +5663,36 @@ where
                 reader
                     .read_to_end(&mut input_data)
                     .with_context(|| format!("Failed to read {}", source.display()))?;
-                let mut compressor = create_gzip_compressor(options.level)?;
-                let compressed = compress_gzip_bytes(&input_data, &mut compressor)?;
-                output_file
-                    .write_all(&compressed)
-                    .with_context(|| format!("Failed to write {}", source.display()))?;
+                if options.level == CompressionLevel::Fastest {
+                    let raw = crate::archive::codecs::deflate_turbo::compress_raw_deflate(
+                        &input_data,
+                        true,
+                    );
+                    let mut crc = Crc32Hasher::new();
+                    crc.update(&input_data);
+                    let mut header = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+                    header[8] = 4; // XFL = fastest compression
+                    output_file
+                        .write_all(&header)
+                        .with_context(|| format!("Failed to write {}", source.display()))?;
+                    output_file
+                        .write_all(&raw)
+                        .with_context(|| format!("Failed to write {}", source.display()))?;
+                    let mut trailer = [0u8; 8];
+                    trailer[..4].copy_from_slice(&crc.finalize().to_le_bytes());
+                    trailer[4..8].copy_from_slice(
+                        &((input_data.len() as u64 & 0xffff_ffff) as u32).to_le_bytes(),
+                    );
+                    output_file
+                        .write_all(&trailer)
+                        .with_context(|| format!("Failed to write {}", source.display()))?;
+                } else {
+                    let mut compressor = create_gzip_compressor(options.level)?;
+                    let compressed = compress_gzip_bytes(&input_data, &mut compressor)?;
+                    output_file
+                        .write_all(&compressed)
+                        .with_context(|| format!("Failed to write {}", source.display()))?;
+                }
             } else {
                 let mut encoder = GzEncoder::new(
                     BufWriter::with_capacity(1024 * 1024, output_file),
@@ -6815,6 +7322,7 @@ where
                 deflate_zip_header_layout(file.input_len),
                 compress_zip_whole_buffer_deflate_into(
                     &reusable_input,
+                    options.level,
                     &mut deflate_compressor,
                     &mut reusable_compressed,
                 )?,
@@ -6999,6 +7507,7 @@ fn compress_parallel_zip_file_chunk(
                 deflate_zip_header_layout(file.input_len),
                 compress_zip_whole_buffer_deflate_into(
                     &reusable_input,
+                    level,
                     &mut deflate_compressor,
                     &mut reusable_compressed,
                 )?,
@@ -7355,14 +7864,21 @@ where
                         }
                         let mut crc = Crc32Hasher::new();
                         crc.update(chunk_slice);
-                        let compressed =
+                        let compressed = if level == CompressionLevel::Fastest && dict_opt.is_none()
+                        {
+                            crate::archive::codecs::deflate_turbo::compress_raw_deflate(
+                                chunk_slice,
+                                spec.is_last,
+                            )
+                        } else {
                             compress_parallel_deflate_bytes_with_compressor_and_scratch(
                                 chunk_slice,
                                 dict_opt,
                                 spec.is_last,
                                 &mut compressor,
                                 &mut scratch,
-                            )?;
+                            )?
+                        };
                         let _ =
                             message_tx.send(ParallelDeflateWorkerMessage::Progress(spec.input_len));
                         Ok(ParallelDeflateChunkOutput {
@@ -7408,6 +7924,7 @@ where
                 let result = compress_parallel_deflate_chunk_reused(
                     &source_path,
                     spec,
+                    level,
                     use_dictionary,
                     Arc::clone(&cancel_requested),
                     &message_tx,
@@ -7609,6 +8126,7 @@ where
 fn compress_parallel_deflate_chunk_reused(
     source_path: &Path,
     spec: ParallelDeflateChunkSpec,
+    level: CompressionLevel,
     use_dictionary: bool,
     cancel_requested: Arc<AtomicBool>,
     message_tx: &mpsc::Sender<ParallelDeflateWorkerMessage>,
@@ -7688,13 +8206,17 @@ fn compress_parallel_deflate_chunk_reused(
     let mut crc = Crc32Hasher::new();
     crc.update(&tls.chunk_buf);
     let dict_opt = (!tls.dictionary_buf.is_empty()).then_some(tls.dictionary_buf.as_slice());
-    let compressed = compress_parallel_deflate_bytes_with_compressor_and_scratch(
-        &tls.chunk_buf,
-        dict_opt,
-        spec.is_last,
-        &mut tls.compressor,
-        &mut tls.scratch,
-    )?;
+    let compressed = if level == CompressionLevel::Fastest && dict_opt.is_none() {
+        crate::archive::codecs::deflate_turbo::compress_raw_deflate(&tls.chunk_buf, spec.is_last)
+    } else {
+        compress_parallel_deflate_bytes_with_compressor_and_scratch(
+            &tls.chunk_buf,
+            dict_opt,
+            spec.is_last,
+            &mut tls.compressor,
+            &mut tls.scratch,
+        )?
+    };
 
     Ok(ParallelDeflateChunkOutput {
         index: spec.index,
@@ -7731,9 +8253,16 @@ fn create_zip_whole_buffer_deflate_compressor(
 
 fn compress_zip_whole_buffer_deflate_into(
     input: &[u8],
+    level: CompressionLevel,
     compressor: &mut WholeBufferDeflateCompressor,
     scratch: &mut Vec<u8>,
 ) -> Result<Vec<u8>> {
+    if level == CompressionLevel::Fastest {
+        return Ok(crate::archive::codecs::deflate_turbo::compress_raw_deflate(
+            input, true,
+        ));
+    }
+
     let output_capacity = compressor.deflate_compress_bound(input.len());
     if scratch.len() < output_capacity {
         scratch.resize(output_capacity, 0);
@@ -7741,6 +8270,17 @@ fn compress_zip_whole_buffer_deflate_into(
     let written = compressor
         .deflate_compress(input, &mut scratch[..output_capacity])
         .map_err(|error| anyhow!("Failed to compress a ZIP deflate buffer: {error}"))?;
+
+    if level == CompressionLevel::Ultra
+        && !input.is_empty()
+        && input.len() <= crate::archive::codecs::zopfli_zip::ZIP_ZOPFLI_MAX_ENTRY_BYTES
+        && let Ok(zopfli_out) =
+            crate::archive::codecs::zopfli_zip::compress_raw_deflate_zopfli(input)
+        && zopfli_out.len() < written
+    {
+        return Ok(zopfli_out);
+    }
+
     Ok(scratch[..written].to_vec())
 }
 
@@ -9895,6 +10435,70 @@ mod tests {
     }
 
     #[test]
+    fn tar_file_compressed_into_zip_uses_deflate_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let tar_path = dir.path().join("silesia.tar");
+        let zip_path = dir.path().join("silesia.zip");
+        let out_dir = dir.path().join("out");
+
+        let mut tar_data = Vec::with_capacity(128 * 1024);
+        let pattern =
+            b"SILESIA_TAR_HEADER_AND_REPETITIVE_TEXT_PAYLOAD_FOR_DEFLATE_CHECK_0123456789\n";
+        while tar_data.len() < 128 * 1024 {
+            tar_data.extend_from_slice(pattern);
+        }
+        fs::write(&tar_path, &tar_data).unwrap();
+
+        let opts = CompressionOptions {
+            format: CompressionFormat::Zip,
+            level: CompressionLevel::Normal,
+            ..CompressionOptions::default()
+        };
+        create_archive_from_sources(
+            std::slice::from_ref(&tar_path),
+            &[],
+            &zip_path,
+            opts,
+            &mut |_| {},
+            &mut || false,
+        )
+        .unwrap();
+
+        {
+            let file = File::open(&zip_path).unwrap();
+            let mut archive = ZipArchive::new(BufReader::new(file)).unwrap();
+            let mut entry = archive.by_index(0).unwrap();
+            assert_eq!(entry.compression(), CompressionMethod::Deflated);
+            assert!(
+                entry.compressed_size() < entry.size() / 2,
+                "expected Deflate compression on .tar input, got {} / {}",
+                entry.compressed_size(),
+                entry.size()
+            );
+            let mut roundtrip = Vec::new();
+            entry.read_to_end(&mut roundtrip).unwrap();
+            assert_eq!(roundtrip, tar_data);
+        }
+
+        fs::create_dir_all(&out_dir).unwrap();
+        super::native::NativeBackend
+            .extract_archive_with_progress_and_cancel(
+                &zip_path,
+                ArchiveFormat::Zip,
+                &ExtractOptions {
+                    output_dir: out_dir.clone(),
+                    overwrite_mode: OverwriteMode::Overwrite,
+                    ..ExtractOptions::default()
+                },
+                &ExtractPathPlan::default(),
+                &mut |_| {},
+                &mut || false,
+            )
+            .unwrap();
+        assert_eq!(fs::read(out_dir.join("silesia.tar")).unwrap(), tar_data);
+    }
+
+    #[test]
     fn magic_byte_executable_and_delta_detection() {
         let dir = tempfile::tempdir().unwrap();
 
@@ -10487,6 +11091,77 @@ mod tests {
         .unwrap();
         assert!(
             super::test::test_archive(&out_7z, None)
+                .unwrap()
+                .is_healthy()
+        );
+    }
+
+    #[test]
+    fn zopfli_ultra_zip_shrinks_below_normal_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("zopfli_src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let mut corpus = Vec::new();
+        for i in 0..800u32 {
+            let line = format!(
+                "{{\"seq\":{i},\"path\":\"src/archive/codecs/mod.rs\",\"status\":\"ok\",\"bytes\":{}}}\n",
+                i * 17 + 91
+            );
+            corpus.extend_from_slice(line.as_bytes());
+        }
+        for k in 0..4 {
+            fs::write(src_dir.join(format!("data_{k}.json")), &corpus).unwrap();
+        }
+
+        let normal_zip = dir.path().join("normal.zip");
+        let ultra_zip = dir.path().join("ultra.zip");
+        for (lvl, out_path) in [
+            (CompressionLevel::Normal, &normal_zip),
+            (CompressionLevel::Ultra, &ultra_zip),
+        ] {
+            create_archive_from_sources(
+                std::slice::from_ref(&src_dir),
+                &[],
+                out_path,
+                CompressionOptions {
+                    format: CompressionFormat::Zip,
+                    level: lvl,
+                    thread_count: 4,
+                    ..CompressionOptions::default()
+                },
+                &mut |_| {},
+                &mut || false,
+            )
+            .unwrap();
+        }
+
+        let normal_sz = fs::metadata(&normal_zip).unwrap().len();
+        let ultra_sz = fs::metadata(&ultra_zip).unwrap().len();
+        assert!(
+            ultra_sz < normal_sz,
+            "expected Ultra Zopfli ZIP ({ultra_sz}) < Normal ZIP ({normal_sz})"
+        );
+
+        let extract_dir = dir.path().join("out_ultra");
+        extract_zip(
+            &ultra_zip,
+            &ExtractOptions {
+                output_dir: extract_dir.clone(),
+                overwrite_mode: OverwriteMode::Overwrite,
+                ..ExtractOptions::default()
+            },
+            &ExtractPathPlan::default(),
+            &mut |_| {},
+            &mut || false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(extract_dir.join("zopfli_src/data_2.json")).unwrap(),
+            corpus
+        );
+        assert!(
+            super::test::test_archive(&ultra_zip, None)
                 .unwrap()
                 .is_healthy()
         );

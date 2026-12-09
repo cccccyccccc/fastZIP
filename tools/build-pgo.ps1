@@ -30,9 +30,10 @@ try {
     $pgoDir = Join-Path ([System.IO.Path]::GetTempPath()) ("fastzip-pgo-" + [System.Guid]::NewGuid().ToString("N"))
     $profRawDir = Join-Path $pgoDir "raw"
     $corpusDir = Join-Path $pgoDir "corpus"
+    $smallDir = Join-Path $pgoDir "small"
     $outDir = Join-Path $pgoDir "archives"
     $extractDir = Join-Path $pgoDir "extracted"
-    New-Item -ItemType Directory -Force -Path $profRawDir, $corpusDir, $outDir, $extractDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $profRawDir, $corpusDir, $smallDir, $outDir, $extractDir | Out-Null
 
     try {
         Write-Host "[1/4] Building instrumented CLI binary (profile-generate)..." -ForegroundColor Cyan
@@ -40,12 +41,19 @@ try {
         & cargo build --release --no-default-features --bin fastzip-cli
         if ($LASTEXITCODE -ne 0) { throw "Instrumented build failed." }
 
-        Write-Host "[2/4] Generating representative archive corpus & collecting profile data..." -ForegroundColor Cyan
+        Write-Host "[2/4] Generating representative Pass 9 archive corpus & collecting profile data..." -ForegroundColor Cyan
         $sampleText = ("FastZIP PGO training payload line with structured fields and repetitive entropy.`r`n" * 6000)
         for ($i = 0; $i -lt 48; $i++) {
             [System.IO.File]::WriteAllText((Join-Path $corpusDir "doc_$i.txt"), $sampleText)
         }
-        # Pseudo-executable payload to exercise BCJ2 + LZMA2 paths
+        [System.IO.File]::WriteAllText((Join-Path $corpusDir "clone_a.rs"), $sampleText)
+        [System.IO.File]::WriteAllText((Join-Path $corpusDir "renamed_clone.cfg"), $sampleText + "// v2")
+
+        $smallJson = "{""id"":1,""engine"":""fastzip"",""status"":""ok""}`r`n" * 64
+        for ($i = 0; $i -lt 96; $i++) {
+            [System.IO.File]::WriteAllText((Join-Path $smallDir "item_$i.json"), $smallJson)
+        }
+
         $exeBytes = New-Object byte[] (512 * 1024)
         $rng = [System.Random]::new(42)
         $rng.NextBytes($exeBytes)
@@ -58,18 +66,52 @@ try {
         }
         [System.IO.File]::WriteAllBytes((Join-Path $corpusDir "sample.exe"), $exeBytes)
 
+        $bigLog = Join-Path $pgoDir "big.log"
+        [System.IO.File]::WriteAllText($bigLog, ("2026-12-09T18:00:00Z INFO codec=deflate_turbo status=200 bytes=4096`r`n" * 180000))
+
         $cli = Join-Path $repoRoot "target\release\fastzip-cli.exe"
-        $targets = @("zip", "7z", "tar.gz", "tar.zst", "tar.lz4", "tar.bz2", "tar.xz")
-        foreach ($fmt in $targets) {
-            $arc = Join-Path $outDir "train.$fmt"
-            & $cli compress $corpusDir -o $arc | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "PGO training compress failed for $fmt" }
-            & $cli test $arc | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "PGO training test failed for $fmt" }
-            $subExtract = Join-Path $extractDir $fmt
-            New-Item -ItemType Directory -Force -Path $subExtract | Out-Null
-            & $cli extract $arc -o $subExtract --overwrite overwrite | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "PGO training extract failed for $fmt" }
+        foreach ($lvl in @("fastest", "normal")) {
+            foreach ($fmt in @("zip", "7z", "tar", "tar.gz", "tar.zst", "tar.lz4", "tar.bz2", "tar.xz")) {
+                $arc = Join-Path $outDir "train_$lvl.$fmt"
+                & $cli compress --level $lvl $corpusDir -o $arc | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "PGO training compress failed for $fmt ($lvl)" }
+                & $cli test $arc | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "PGO training test failed for $fmt ($lvl)" }
+                $subExtract = Join-Path $extractDir "${lvl}_${fmt}"
+                New-Item -ItemType Directory -Force -Path $subExtract | Out-Null
+                & $cli extract $arc -o $subExtract --overwrite overwrite | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "PGO training extract failed for $fmt ($lvl)" }
+            }
+            foreach ($sfmt in @("gz", "xz", "zst", "lz4", "bz2")) {
+                $arc = Join-Path $outDir "big_$lvl.$sfmt"
+                & $cli compress --level $lvl $bigLog -o $arc | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "PGO single compress failed for $sfmt ($lvl)" }
+                & $cli test $arc | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "PGO single test failed for $sfmt ($lvl)" }
+                $subExtract = Join-Path $extractDir "single_${lvl}_${sfmt}"
+                New-Item -ItemType Directory -Force -Path $subExtract | Out-Null
+                & $cli extract $arc -o $subExtract --overwrite overwrite | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "PGO single extract failed for $sfmt ($lvl)" }
+            }
+        }
+
+        $ultraZip = Join-Path $outDir "ultra_small.zip"
+        & $cli compress --level ultra $smallDir -o $ultraZip | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "PGO Ultra Zopfli ZIP failed" }
+        & $cli test $ultraZip | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "PGO Ultra Zopfli test failed" }
+
+        $py = Get-Command python -ErrorAction SilentlyContinue
+        if ($py) {
+            $extGz = Join-Path $outDir "ext_std.log.gz"
+            $extZip = Join-Path $outDir "ext_std.zip"
+            & $py.Source -c "import gzip, zipfile; d=open(r'$bigLog','rb').read(); gzip.open(r'$extGz','wb',compresslevel=6).write(d); zf=zipfile.ZipFile(r'$extZip','w',zipfile.ZIP_DEFLATED,compresslevel=6); zf.writestr('big.log', d); zf.close()"
+            foreach ($extArc in @($extGz, $extZip)) {
+                & $cli test $extArc | Out-Null
+                $subExt = Join-Path $extractDir ([System.IO.Path]::GetFileNameWithoutExtension($extArc))
+                New-Item -ItemType Directory -Force -Path $subExt | Out-Null
+                & $cli extract $extArc -o $subExt --overwrite overwrite | Out-Null
+            }
         }
 
         Write-Host "[3/4] Merging raw profile data..." -ForegroundColor Cyan

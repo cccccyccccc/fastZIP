@@ -33,12 +33,14 @@ twox-hash = { version = "2.1", default-features = false, features = ["xxhash32"]
 wim-parser = "0.1"
 zip = { version = "2.4", default-features = false, features = ["aes-crypto", "bzip2", "deflate-flate2", "flate2", "deflate64", "lzma", "time", "zstd", "xz"] }
 zstd = { version = "0.13", features = ["zstdmt"] }
+zopfli = { version = "0.8.4", default-features = false, features = ["std"] }
 iso9660_simple = "0.2.3"
 ureq = { version = "2", features = ["json"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Antimalware", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7"
 mimalloc = { version = "0.1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
@@ -99,4 +101,7 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.lz4-sys]
+opt-level = 3
+
+[profile.dev.package.zopfli]
 opt-level = 3

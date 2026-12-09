@@ -670,7 +670,8 @@ fn gzip_worker_loop(
             }
         };
 
-        let result = deflate_gzip_chunk(job, &mut compressor, &mut scratch, emit_indep_marker);
+        let result =
+            deflate_gzip_chunk(job, level, &mut compressor, &mut scratch, emit_indep_marker);
         let is_err = result.is_err();
         if result_tx.send(result).is_err() || is_err {
             break;
@@ -681,19 +682,34 @@ fn gzip_worker_loop(
 fn deflate_raw_slice(
     data: &[u8],
     dict: Option<&[u8]>,
+    level: u32,
     is_last: bool,
     compressor: &mut Compress,
     scratch: &mut [u8],
     emit_indep_marker: bool,
 ) -> io::Result<(Vec<u8>, Crc32Hasher)> {
+    let raw_len = data.len();
+    let mut crc = Crc32Hasher::new();
+    crc.update(data);
+
+    if level == 1 && dict.is_none() {
+        let mut compressed =
+            crate::archive::codecs::deflate_turbo::compress_raw_deflate(data, is_last);
+        if !is_last && emit_indep_marker {
+            if !compressed.ends_with(&[0x00, 0x00, 0xFF, 0xFF]) {
+                return Err(io::Error::other(
+                    "Parallel GZIP turbo chunk did not terminate with DEFLATE sync marker",
+                ));
+            }
+            compressed.extend_from_slice(&GZIP_EMPTY_STORED_BLOCK);
+        }
+        return Ok((compressed, crc));
+    }
+
     compressor.reset();
     if let Some(dict) = dict.filter(|d| !d.is_empty()) {
         compressor.set_dictionary(dict).map_err(io::Error::other)?;
     }
-
-    let raw_len = data.len();
-    let mut crc = Crc32Hasher::new();
-    crc.update(data);
 
     let mut compressed = Vec::with_capacity(raw_len / 2 + 256);
     let mut offset = 0usize;
@@ -752,6 +768,7 @@ fn deflate_raw_slice(
 
 fn deflate_gzip_chunk(
     job: GzipChunkJob,
+    level: u32,
     compressor: &mut Compress,
     scratch: &mut [u8],
     emit_indep_marker: bool,
@@ -760,6 +777,7 @@ fn deflate_gzip_chunk(
     let (compressed, crc) = deflate_raw_slice(
         &job.data,
         job.dict.as_deref(),
+        level,
         job.is_last,
         compressor,
         scratch,
@@ -794,7 +812,8 @@ pub(crate) fn compress_gzip_mmap_parallel<W: Write>(
     if mmap.is_empty() {
         let mut comp = Compress::new(Compression::new(level), false);
         let mut scratch = vec![0u8; GZIP_SCRATCH_BYTES];
-        let (compressed, crc) = deflate_raw_slice(&[], None, true, &mut comp, &mut scratch, false)?;
+        let (compressed, crc) =
+            deflate_raw_slice(&[], None, level, true, &mut comp, &mut scratch, false)?;
         writer.write_all(&compressed)?;
         let mut trailer = [0u8; 8];
         trailer[..4].copy_from_slice(&crc.finalize().to_le_bytes());
@@ -832,6 +851,7 @@ pub(crate) fn compress_gzip_mmap_parallel<W: Write>(
             let (compressed, crc) = deflate_raw_slice(
                 &mmap[start..end],
                 dict,
+                level,
                 is_last,
                 comp,
                 scratch,

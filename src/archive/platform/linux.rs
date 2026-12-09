@@ -1,14 +1,17 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
+use io_uring::{IoUring, opcode, squeue, types};
+
 const LARGE_MMAP_BYTES: usize = 4 * 1024 * 1024;
 const DIR_FD_CACHE_CAP: usize = 128;
+const IO_URING_BATCH_LIMIT: usize = 32;
 
 pub(crate) fn open_file_sequential(path: &Path) -> io::Result<File> {
     let file = File::open(path)?;
@@ -233,5 +236,249 @@ impl DirFdCache {
         }
 
         create_output_file(path, expected_size)
+    }
+
+    fn prepare_openat(&mut self, path: &Path) -> Option<(libc::c_int, CString)> {
+        let parent = path.parent()?;
+        let file_name = path.file_name()?;
+        if parent.as_os_str().is_empty() {
+            return None;
+        }
+        let name_cstr = CString::new(file_name.as_bytes()).ok()?;
+        let dir_fd = self.get_or_open_dir(parent)?;
+        Some((dir_fd, name_cstr))
+    }
+}
+
+pub(crate) struct SmallFileBatchWriter {
+    dir_cache: DirFdCache,
+    ring: Option<IoUring>,
+}
+
+impl SmallFileBatchWriter {
+    pub(crate) fn new() -> Self {
+        Self {
+            dir_cache: DirFdCache::new(),
+            ring: IoUring::new(128).ok(),
+        }
+    }
+
+    pub(crate) fn dir_cache_mut(&mut self) -> &mut DirFdCache {
+        &mut self.dir_cache
+    }
+
+    pub(crate) fn create_file(&mut self, path: &Path, expected_size: u64) -> io::Result<File> {
+        self.dir_cache.create_file(path, expected_size)
+    }
+
+    pub(crate) fn write_batch(&mut self, items: &[(&Path, &[u8])]) -> io::Result<()> {
+        if self.ring.is_none() || items.len() < 2 {
+            return self.write_sequential_fallback(items);
+        }
+
+        for chunk in items.chunks(IO_URING_BATCH_LIMIT) {
+            if self.ring.is_some() {
+                match self.write_uring_chunk(chunk) {
+                    Ok(()) => continue,
+                    Err(err) if self.ring.is_none() => {
+                        let _ = err;
+                        self.write_sequential_fallback(chunk)?;
+                        continue;
+                    }
+                    Err(err) if err.raw_os_error() == Some(libc::EMFILE) => {
+                        self.dir_cache.dirs.clear();
+                        self.write_sequential_fallback(chunk)?;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            self.write_sequential_fallback(chunk)?;
+        }
+        Ok(())
+    }
+
+    fn write_sequential_fallback(&mut self, items: &[(&Path, &[u8])]) -> io::Result<()> {
+        for &(path, data) in items {
+            let mut out = self.dir_cache.create_file(path, data.len() as u64)?;
+            out.write_all(data)?;
+        }
+        Ok(())
+    }
+
+    fn write_uring_chunk(&mut self, chunk: &[(&Path, &[u8])]) -> io::Result<()> {
+        struct PreparedSpec<'a> {
+            path: &'a Path,
+            data: &'a [u8],
+            dir_fd: libc::c_int,
+            name_cstr: CString,
+        }
+
+        let mut specs = Vec::with_capacity(chunk.len());
+        let mut fallback_items = Vec::new();
+        for &(path, data) in chunk {
+            if data.len() <= u32::MAX as usize
+                && let Some((dir_fd, name_cstr)) = self.dir_cache.prepare_openat(path)
+            {
+                specs.push(PreparedSpec {
+                    path,
+                    data,
+                    dir_fd,
+                    name_cstr,
+                });
+            } else {
+                fallback_items.push((path, data));
+            }
+        }
+
+        if specs.is_empty() {
+            return self.write_sequential_fallback(&fallback_items);
+        }
+
+        let n = specs.len();
+        let mut opened_fds: Vec<Option<OwnedFd>> = (0..n).map(|_| None).collect();
+        let mut open_err: Option<io::Error> = None;
+
+        {
+            let ring = self.ring.as_mut().expect("io_uring checked");
+            {
+                let mut sq = ring.submission();
+                for (i, spec) in specs.iter().enumerate() {
+                    let sqe = opcode::OpenAt::new(types::Fd(spec.dir_fd), spec.name_cstr.as_ptr())
+                        .flags(libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC)
+                        .mode(0o644)
+                        .build()
+                        .user_data(i as u64);
+                    unsafe {
+                        let _ = sq.push(&sqe);
+                    }
+                }
+            }
+
+            if let Err(err) = ring.submit_and_wait(n) {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+                ) {
+                    self.ring = None;
+                }
+                return Err(err);
+            }
+
+            for cqe in ring.completion() {
+                let idx = cqe.user_data() as usize;
+                let res = cqe.result();
+                if res >= 0 && idx < n {
+                    opened_fds[idx] = Some(unsafe { OwnedFd::from_raw_fd(res) });
+                } else if open_err.is_none() {
+                    open_err = Some(io::Error::from_raw_os_error(-res));
+                }
+            }
+        }
+
+        if let Some(err) = open_err {
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+            ) {
+                self.ring = None;
+            }
+            for spec in &specs {
+                let _ = std::fs::remove_file(spec.path);
+            }
+            return Err(err);
+        }
+
+        let mut raw_fds: Vec<libc::c_int> = opened_fds
+            .iter_mut()
+            .map(|opt| opt.take().expect("all openat succeeded").into_raw_fd())
+            .collect();
+        let mut fd_closed = vec![false; n];
+        let mut written_lens = vec![0isize; n];
+        let mut expected_cqes = 0usize;
+        let mut io_err: Option<io::Error> = None;
+
+        {
+            let ring = self.ring.as_mut().expect("io_uring checked");
+            {
+                let mut sq = ring.submission();
+                for (i, spec) in specs.iter().enumerate() {
+                    let fd = types::Fd(raw_fds[i]);
+                    if !spec.data.is_empty() {
+                        let write_sqe =
+                            opcode::Write::new(fd, spec.data.as_ptr(), spec.data.len() as u32)
+                                .offset(0)
+                                .build()
+                                .flags(squeue::Flags::IO_LINK)
+                                .user_data(((i as u64) << 1) | 0);
+                        unsafe {
+                            let _ = sq.push(&write_sqe);
+                        }
+                        expected_cqes += 1;
+                    }
+                    let close_sqe = opcode::Close::new(fd)
+                        .build()
+                        .user_data(((i as u64) << 1) | 1);
+                    unsafe {
+                        let _ = sq.push(&close_sqe);
+                    }
+                    expected_cqes += 1;
+                }
+            }
+
+            if let Err(err) = ring.submit_and_wait(expected_cqes) {
+                io_err = Some(err);
+            } else {
+                for cqe in ring.completion() {
+                    let tag = cqe.user_data();
+                    let idx = (tag >> 1) as usize;
+                    let is_close = (tag & 1) != 0;
+                    let res = cqe.result();
+                    if idx < n {
+                        if is_close {
+                            if res >= 0 {
+                                fd_closed[idx] = true;
+                            }
+                        } else if res < 0 {
+                            if io_err.is_none() {
+                                io_err = Some(io::Error::from_raw_os_error(-res));
+                            }
+                        } else {
+                            written_lens[idx] = res as isize;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Guarantee every descriptor is closed even if a linked SQE canceled its Close.
+        for (i, &closed) in fd_closed.iter().enumerate() {
+            if !closed && raw_fds[i] >= 0 {
+                unsafe {
+                    libc::close(raw_fds[i]);
+                }
+                raw_fds[i] = -1;
+            }
+        }
+
+        if let Some(err) = io_err {
+            for spec in &specs {
+                let _ = std::fs::remove_file(spec.path);
+            }
+            return Err(err);
+        }
+
+        // Complete any rare short writes sequentially.
+        for (i, spec) in specs.iter().enumerate() {
+            if !spec.data.is_empty() {
+                let done = written_lens[i] as usize;
+                if done < spec.data.len() {
+                    let out = OpenOptions::new().write(true).open(spec.path)?;
+                    out.write_all_at(&spec.data[done..], done as u64)?;
+                }
+            }
+        }
+
+        self.write_sequential_fallback(&fallback_items)
     }
 }

@@ -1,13 +1,17 @@
 use std::cell::RefCell;
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use libdeflater::Decompressor as WholeBufferDeflateDecompressor;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use sevenz_turbo::{ArchiveReader as SevenZReader, Password as SevenZPassword};
+use sevenz_turbo::{
+    ArchiveReader as SevenZReader, BlockDecoder as SevenZBlockDecoder, Password as SevenZPassword,
+};
 use tar::Archive as TarArchive;
 use zip::{CompressionMethod, ZipArchive};
 
@@ -15,8 +19,8 @@ use super::codecs::bz2_parallel::try_test_bz2_mmap_parallel;
 use super::codecs::tar_mmap::try_test_tar_mmap;
 use super::codecs::xz_parallel::try_test_xz_mmap_parallel;
 use super::native::{
-    ARCHIVE_IO_BUF_BYTES, ArchiveInputReader, open_archive_input_reader,
-    open_parallel_gzip_reader_for_path, open_parallel_xz_reader_for_path,
+    ARCHIVE_IO_BUF_BYTES, ArchiveInputReader, open_archive_buffered, open_archive_input_reader,
+    open_file_sequential, open_parallel_gzip_reader_for_path, open_parallel_xz_reader_for_path,
     open_parallel_zstd_reader_for_path,
 };
 use super::parallel_stream::{
@@ -494,20 +498,94 @@ fn test_7z(
         .unwrap_or_else(SevenZPassword::empty);
 
     let (input_reader, _) = open_archive_input_reader(path)?;
-    let mut archive = SevenZReader::new(input_reader, sevenz_password)
+    let is_single_file = matches!(input_reader, ArchiveInputReader::Single(_));
+    let mut archive = SevenZReader::new(input_reader, sevenz_password.clone())
         .map_err(|e| anyhow!("Failed to open 7z archive {}: {e}", path.display()))?;
-    archive.set_thread_count(parallel_decode_threads() as u32);
-    archive.set_adaptive_lzma2(true);
+    let threads = parallel_decode_threads().clamp(1, 16) as u32;
+    archive.set_thread_count(threads);
+    if is_single_file {
+        archive.set_input_complete(true);
+        if let Ok(pos_file) = open_file_sequential(path) {
+            archive.set_positional_source(pos_file);
+        }
+    }
+
     let mut report = TestReport::new_empty(path, *format, started);
-    let mut buffer = vec![0u8; ARCHIVE_IO_BUF_BYTES];
+
+    if is_single_file && archive.archive().blocks.len() > 1 {
+        let parsed = archive.archive().clone();
+        drop(archive);
+
+        let block_count = parsed.blocks.len();
+        let threads_per_block = (threads as usize / block_count.max(1)).clamp(1, 8) as u32;
+        let entries_tested = AtomicU64::new(0);
+        let entries_failed = AtomicU64::new(0);
+        let bytes_read = AtomicU64::new(0);
+        let errors = Mutex::new(Vec::<String>::new());
+
+        for file in &parsed.files {
+            if !file.is_directory() && !file.has_stream {
+                entries_tested.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        (0..block_count)
+            .into_par_iter()
+            .try_for_each(|block_index| -> Result<()> {
+                let mut source = open_archive_buffered(path)?;
+                let mut decoder = SevenZBlockDecoder::new(
+                    threads_per_block,
+                    block_index,
+                    &parsed,
+                    &sevenz_password,
+                    &mut source,
+                );
+                decoder.set_input_complete(true);
+                decoder
+                    .for_each_entries_direct(&mut |entry, reader| {
+                        if entry.is_directory() {
+                            return Ok(true);
+                        }
+                        entries_tested.fetch_add(1, Ordering::Relaxed);
+                        if !entry.has_stream || entry.size == 0 {
+                            return Ok(true);
+                        }
+                        match reader.write_rest(&mut io::sink()) {
+                            Ok(bytes) => {
+                                bytes_read.fetch_add(bytes, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                entries_failed.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(mut errs) = errors.lock() {
+                                    errs.push(format!("{}: {e:#}", entry.name()));
+                                }
+                            }
+                        }
+                        Ok(true)
+                    })
+                    .map_err(|e| {
+                        anyhow!("7z integrity check failed for {}: {e}", path.display())
+                    })?;
+                Ok(())
+            })?;
+
+        report.entries_tested = entries_tested.load(Ordering::Relaxed);
+        report.entries_failed = entries_failed.load(Ordering::Relaxed);
+        report.bytes_read = bytes_read.load(Ordering::Relaxed);
+        if let Ok(mut errs) = errors.lock() {
+            report.errors = std::mem::take(&mut *errs);
+        }
+        report.elapsed = started.elapsed();
+        return Ok(report);
+    }
 
     archive
-        .for_each_entries(|entry, reader| {
+        .for_each_entries_direct(|entry, reader| {
             if entry.is_directory() {
                 return Ok(true);
             }
             report.entries_tested += 1;
-            match read_all(reader, &mut buffer) {
+            match reader.write_rest(&mut io::sink()) {
                 Ok(bytes) => report.bytes_read += bytes,
                 Err(e) => {
                     report.entries_failed += 1;

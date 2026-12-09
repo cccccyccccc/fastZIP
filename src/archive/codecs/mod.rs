@@ -1,8 +1,10 @@
 pub(crate) mod bz2_parallel;
 pub(crate) mod deflate_rapid;
+pub(crate) mod deflate_turbo;
 pub(crate) mod lz4_native;
 pub(crate) mod tar_mmap;
 pub(crate) mod xz_parallel;
+pub(crate) mod zopfli_zip;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -14,6 +16,8 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 
+#[cfg(target_os = "linux")]
+use super::platform::SmallFileBatchWriter;
 use super::platform::{self, DeferredFileCloser, DirFdCache, HardwareTopology};
 use super::{
     ExtractOptions, ExtractionReport, OverwriteMode, amsi_scan_data, ensure_directory_cached,
@@ -249,32 +253,118 @@ where
             let closer_ref = Arc::clone(&closer);
             scope.spawn(move || {
                 platform::configure_worker_thread();
-                let mut dir_cache = DirFdCache::new();
-                loop {
-                    if cancel_ref.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(idx) else {
-                        break;
-                    };
-                    if let Err(err) = write_slice_to_item(
-                        src_file,
-                        mmap,
-                        item,
-                        &mut dir_cache,
-                        &closer_ref,
-                        options,
-                        cancel_ref,
-                        prog_ref,
-                    ) {
-                        cancel_ref.store(true, Ordering::Relaxed);
-                        if let Ok(mut slot) = err_ref.lock()
-                            && slot.is_none()
-                        {
-                            *slot = Some(format!("{err:#}"));
+                #[cfg(target_os = "linux")]
+                {
+                    const BATCH_SMALL_LIMIT: usize = 128 * 1024;
+                    let mut batch_writer = SmallFileBatchWriter::new();
+                    let mut batch_items: Vec<(&Path, &[u8])> = Vec::with_capacity(32);
+                    let mut batch_bytes = 0u64;
+                    loop {
+                        if cancel_ref.load(Ordering::Relaxed) {
+                            break;
                         }
-                        break;
+                        let start = next_ref.fetch_add(32, Ordering::Relaxed);
+                        if start >= items.len() {
+                            break;
+                        }
+                        let end = (start + 32).min(items.len());
+                        batch_items.clear();
+                        batch_bytes = 0;
+
+                        for item in &items[start..end] {
+                            if !item.atomic_replace
+                                && !options.scan_files
+                                && item.data_len <= BATCH_SMALL_LIMIT
+                            {
+                                if let Some(slice_end) = item.data_start.checked_add(item.data_len)
+                                    && let Some(data) = mmap.get(item.data_start..slice_end)
+                                {
+                                    batch_items.push((item.destination.as_path(), data));
+                                    batch_bytes += data.len() as u64;
+                                    continue;
+                                }
+                            }
+                            if !batch_items.is_empty() {
+                                if let Err(err) = batch_writer.write_batch(&batch_items) {
+                                    cancel_ref.store(true, Ordering::Relaxed);
+                                    if let Ok(mut slot) = err_ref.lock()
+                                        && slot.is_none()
+                                    {
+                                        *slot = Some(format!("{err:#}"));
+                                    }
+                                    break;
+                                }
+                                if batch_bytes > 0 {
+                                    prog_ref.fetch_add(batch_bytes, Ordering::Relaxed);
+                                }
+                                batch_items.clear();
+                                batch_bytes = 0;
+                            }
+                            if let Err(err) = write_slice_to_item(
+                                src_file,
+                                mmap,
+                                item,
+                                batch_writer.dir_cache_mut(),
+                                &closer_ref,
+                                options,
+                                cancel_ref,
+                                prog_ref,
+                            ) {
+                                cancel_ref.store(true, Ordering::Relaxed);
+                                if let Ok(mut slot) = err_ref.lock()
+                                    && slot.is_none()
+                                {
+                                    *slot = Some(format!("{err:#}"));
+                                }
+                                break;
+                            }
+                        }
+
+                        if !batch_items.is_empty() && !cancel_ref.load(Ordering::Relaxed) {
+                            if let Err(err) = batch_writer.write_batch(&batch_items) {
+                                cancel_ref.store(true, Ordering::Relaxed);
+                                if let Ok(mut slot) = err_ref.lock()
+                                    && slot.is_none()
+                                {
+                                    *slot = Some(format!("{err:#}"));
+                                }
+                                break;
+                            }
+                            if batch_bytes > 0 {
+                                prog_ref.fetch_add(batch_bytes, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let mut dir_cache = DirFdCache::new();
+                    loop {
+                        if cancel_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(idx) else {
+                            break;
+                        };
+                        if let Err(err) = write_slice_to_item(
+                            src_file,
+                            mmap,
+                            item,
+                            &mut dir_cache,
+                            &closer_ref,
+                            options,
+                            cancel_ref,
+                            prog_ref,
+                        ) {
+                            cancel_ref.store(true, Ordering::Relaxed);
+                            if let Ok(mut slot) = err_ref.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(format!("{err:#}"));
+                            }
+                            break;
+                        }
                     }
                 }
                 active_ref.fetch_sub(1, Ordering::Release);
