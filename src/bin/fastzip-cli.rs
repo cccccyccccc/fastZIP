@@ -9,28 +9,13 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-#[cfg(target_os = "windows")]
-#[path = "../amsi.rs"]
-mod amsi;
-#[path = "../archive/mod.rs"]
-mod archive;
-#[path = "../benchmark.rs"]
-mod benchmark;
-#[path = "../encoding.rs"]
-mod encoding;
-#[path = "../hash.rs"]
-mod hash;
-#[path = "../serde_helpers.rs"]
-mod serde_helpers;
-#[path = "../settings.rs"]
-mod settings;
-
-use archive::{
+use fastzip::archive::{
     ArchiveFormat, ArchiveService, CompressionFormat, CompressionLevel, CompressionOptions,
     ExtractOptions, OverwriteMode, ZipCompressionMethod, all_supported_formats,
     parse_volume_size_spec, suggested_extract_output_dir,
 };
-use encoding::FilenameEncoding;
+use fastzip::encoding::FilenameEncoding;
+use fastzip::{benchmark, hash, settings};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -461,7 +446,7 @@ fn run() -> Result<()> {
             }
         }
         Command::Checksum { files, algo } => {
-            use hash::{HashAlgorithm, file_checksum};
+            use fastzip::hash::{HashAlgorithm, file_checksum};
             let algorithm = match algo {
                 HashAlgoArg::Sha256 => HashAlgorithm::Sha256,
                 HashAlgoArg::Blake3 => HashAlgorithm::Blake3,

@@ -1627,6 +1627,10 @@ fn prepare_deflate_chunks(
     if deflate_data.len() < RAPID_MIN_DEFLATE_BYTES || threads <= 1 {
         return None;
     }
+    let first_hdr = deflate_data[0] & 0b111;
+    if first_hdr == 0b011 || first_hdr == 0b001 {
+        return None;
+    }
     let max_chunks = (deflate_data.len() / RAPID_MIN_CHUNK_BYTES).max(1);
     let target_chunks = (deflate_data.len() / RAPID_TARGET_CHUNK_BYTES)
         .max(threads.min(max_chunks))

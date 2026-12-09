@@ -61,6 +61,9 @@ harness = false
 default = ["gui"]
 gui = ["tauri"]
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = 3
 lto = "fat"

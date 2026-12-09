@@ -2793,9 +2793,9 @@ const ZSTD_PAR_DECODE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
 pub(crate) fn zstd_parallel_profile(level: i32, requested_threads: usize) -> (usize, usize) {
     if level <= 3 {
-        (4 * 1024 * 1024, requested_threads.clamp(1, 32))
+        (4 * 1024 * 1024, requested_threads.clamp(1, 16))
     } else if level <= 9 {
-        (8 * 1024 * 1024, requested_threads.clamp(1, 32))
+        (8 * 1024 * 1024, requested_threads.clamp(1, 16))
     } else if level <= 15 {
         (16 * 1024 * 1024, requested_threads.clamp(1, 8))
     } else {

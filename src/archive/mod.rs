@@ -679,10 +679,10 @@ impl CompressionLevel {
 
     pub fn zstd_level(self) -> i64 {
         match self {
-            Self::Fastest => -3,
+            Self::Fastest => 1,
             Self::Fast => 3,
-            Self::Normal => 9,
-            Self::Maximum => 15,
+            Self::Normal => 6,
+            Self::Maximum => 12,
             Self::Ultra => 19,
         }
     }
@@ -2227,12 +2227,15 @@ where
             }
 
             let handle = scope.spawn(|| -> Result<()> {
+                let entry_count = prepared_files.len();
                 let res = prepared_files.par_iter().try_for_each_init(
                     || None::<ZipArchive<Cursor<&[u8]>>>,
                     |cached_archive, entry| {
                         if cancel_flag.load(Ordering::Relaxed) {
                             bail!("Operation canceled");
                         }
+                        let allow_rapid = entry_count <= 2
+                            || (entry_count <= 4 && entry.uncompressed_size >= 64 * 1024 * 1024);
                         extract_single_mmap_zip_entry(
                             src_file,
                             mmap,
@@ -2240,6 +2243,7 @@ where
                             entry,
                             options,
                             cached_archive,
+                            allow_rapid,
                             &|destination, data| {
                                 if let Some(pool) = write_pool.as_ref()
                                     && data.len() <= ZIP_WRITE_POOL_INLINE_MAX_BYTES
@@ -2303,11 +2307,14 @@ where
         worker_result?;
     } else {
         let mut cached_archive: Option<ZipArchive<Cursor<&[u8]>>> = None;
+        let entry_count = prepared_files.len();
         for entry in &prepared_files {
             if should_cancel() {
                 cancel_flag.store(true, Ordering::Relaxed);
                 bail!("Operation canceled");
             }
+            let allow_rapid = entry_count <= 2
+                || (entry_count <= 4 && entry.uncompressed_size >= 64 * 1024 * 1024);
             extract_single_mmap_zip_entry(
                 src_file,
                 mmap,
@@ -2315,6 +2322,7 @@ where
                 entry,
                 options,
                 &mut cached_archive,
+                allow_rapid,
                 &|_, _| Ok(false),
                 &mut *progress,
                 &mut *should_cancel,
@@ -2326,6 +2334,7 @@ where
     Ok(report)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_single_mmap_zip_entry<'a, F, C>(
     src_file: Option<&File>,
     mmap: &'a [u8],
@@ -2333,6 +2342,7 @@ fn extract_single_mmap_zip_entry<'a, F, C>(
     entry: &PreparedZipExtractEntry,
     options: &ExtractOptions,
     cached_archive: &mut Option<ZipArchive<Cursor<&'a [u8]>>>,
+    allow_rapid: bool,
     try_enqueue_write: &dyn Fn(&Path, &[u8]) -> Result<bool>,
     progress: &mut F,
     should_cancel: &mut C,
@@ -2521,7 +2531,8 @@ where
         }
     }
 
-    if !entry.encrypted
+    if allow_rapid
+        && !entry.encrypted
         && entry.method == CompressionMethod::Deflated
         && entry.chunk_index.is_none()
         && !options.scan_files

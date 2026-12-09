@@ -257,11 +257,20 @@ fn test_zip_parallel_mmap(
     }
 
     let mut report = TestReport::new_empty(path, *format, started);
-    if total_uncompressed <= ZIP_TEST_PARALLEL_MIN_BYTES || entries.len() <= 1 {
+    let entry_count = entries.len();
+    if total_uncompressed <= ZIP_TEST_PARALLEL_MIN_BYTES || entry_count <= 1 {
         let mut cached_archive = None::<ZipArchive<Cursor<&[u8]>>>;
         for entry in &entries {
             report.entries_tested += 1;
-            match test_single_mmap_zip_entry(mmap, entry, password_ref, &mut cached_archive) {
+            let allow_rapid = entry_count <= 2
+                || (entry_count <= 4 && entry.uncompressed_size >= 64 * 1024 * 1024);
+            match test_single_mmap_zip_entry(
+                mmap,
+                entry,
+                password_ref,
+                &mut cached_archive,
+                allow_rapid,
+            ) {
                 Ok(bytes) => report.bytes_read += bytes,
                 Err((idx, reason)) => {
                     report.entries_failed += 1;
@@ -282,7 +291,9 @@ fn test_zip_parallel_mmap(
         .map_init(
             || None::<ZipArchive<Cursor<&[u8]>>>,
             |cached_archive, entry| {
-                test_single_mmap_zip_entry(mmap, &entry, password_ref, cached_archive)
+                let allow_rapid = entry_count <= 2
+                    || (entry_count <= 4 && entry.uncompressed_size >= 64 * 1024 * 1024);
+                test_single_mmap_zip_entry(mmap, &entry, password_ref, cached_archive, allow_rapid)
             },
         )
         .collect();
@@ -311,6 +322,7 @@ fn test_single_mmap_zip_entry<'a>(
     entry: &PreparedZipTestEntry,
     password: Option<&str>,
     cached_archive: &mut Option<ZipArchive<Cursor<&'a [u8]>>>,
+    allow_rapid: bool,
 ) -> std::result::Result<u64, (usize, String)> {
     thread_local! {
         static TEST_DECOMP: RefCell<(WholeBufferDeflateDecompressor, Vec<u8>, Vec<u8>)> =
@@ -386,7 +398,8 @@ fn test_single_mmap_zip_entry<'a>(
         }
     }
 
-    if !entry.encrypted
+    if allow_rapid
+        && !entry.encrypted
         && entry.method == CompressionMethod::Deflated
         && entry.chunk_index.is_none()
         && entry.compressed_size >= 1024 * 1024

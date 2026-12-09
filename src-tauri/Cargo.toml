@@ -19,7 +19,7 @@ mimalloc = { version = "0.1", default-features = false }
 
 [lib]
 name = "fastzip_tauri_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "fastzip"

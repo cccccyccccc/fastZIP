@@ -8,17 +8,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::io::{Read, Seek, SeekFrom};
 use std::process::Command;
 
-#[cfg(target_os = "windows")]
-#[path = "../amsi.rs"]
-mod amsi;
-#[path = "../archive/mod.rs"]
-mod archive;
-#[path = "../encoding.rs"]
-mod encoding;
-#[path = "../serde_helpers.rs"]
-mod serde_helpers;
-
-use archive::{ArchiveService, ExtractOptions, ExtractPathPlan, OverwriteMode};
+use fastzip::archive::{ArchiveService, ExtractOptions, ExtractPathPlan, OverwriteMode};
+use fastzip::encoding::FilenameEncoding;
 
 /// Magic bytes marking the start of the SFX footer.
 const SFX_MAGIC: &[u8; 8] = b"FSTZPSFX";
@@ -98,7 +89,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         overwrite_mode: OverwriteMode::Overwrite,
         keep_paths: true,
         password: None,
-        filename_encoding: encoding::FilenameEncoding::Utf8,
+        filename_encoding: FilenameEncoding::Utf8,
         scan_files: false,
     };
 
